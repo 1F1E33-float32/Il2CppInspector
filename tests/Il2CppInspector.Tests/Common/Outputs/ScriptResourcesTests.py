@@ -10,7 +10,6 @@ import time
 import traceback
 import types
 import unittest
-import uuid
 from unittest.mock import Mock, call, patch
 
 
@@ -111,7 +110,7 @@ def terminal_classes(**globals):
     namespace = target_classes("IDA", **globals)
     tree = ast.parse((SCRIPTS / "IDA_terminal.py").read_text())
     tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
-    namespace.update(time=time, tqdm=ProgressBar, Path=Path, json=json, os=os, uuid=uuid,
+    namespace.update(time=time, tqdm=ProgressBar, Path=Path, json=json, os=os,
                      contextlib=contextlib, traceback=traceback,
                      print=lambda *args, **kwargs: None)
     exec(compile(tree, "IDA_terminal.py", "exec"), namespace)
@@ -202,9 +201,7 @@ class ScriptResourcesTests(unittest.TestCase):
             status.check_cancelled()
         self.assertEqual(status.keys.getwch.call_count, 3)
 
-    def test_terminal_checkpoint_is_committed_after_database_and_matches_its_marker(self):
-        node = Mock()
-        node.supset.return_value = True
+    def test_terminal_checkpoint_saves_database_before_json_and_resumes_directly(self):
         auto = Mock(spec=["enable_auto"])
         auto.enable_auto.return_value = True
         ida = Mock(IDB_COMPRESSED=2, spec=["IDB_COMPRESSED", "inf_set_pack_mode"])
@@ -215,15 +212,12 @@ class ScriptResourcesTests(unittest.TestCase):
                             "get_path", "save_database", "is_database_flag", "set_database_flag"])
         loader.is_database_flag.side_effect = database_flags.__getitem__
         loader.set_database_flag.side_effect = database_flags.__setitem__
-        segment, nalt = Mock(), Mock()
+        segment = Mock()
         segment.get_segm_qty.return_value = 1
-        nalt.get_imagebase.return_value = 0x180000000
-        nalt.retrieve_input_file_sha256.return_value = b"input"
-        ns = terminal_classes(ida_auto=auto, ida_ida=ida, ida_loader=loader, ida_segment=segment, ida_nalt=nalt)
+        ns = terminal_classes(ida_auto=auto, ida_ida=ida, ida_loader=loader, ida_segment=segment)
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "il2cpp_t.progress.json"
             database = Path(directory) / "test.i64"
-            identity = dict(imagebase=0x180000000, input_sha256=b"input".hex())
             checkpoint.write_text("previous")
             ns["ida_loader"].get_path.return_value = str(database)
             def save(*args):
@@ -236,33 +230,25 @@ class ScriptResourcesTests(unittest.TestCase):
             ns["ida_loader"].save_database.side_effect = save
             # Pausing while replaying skipped stages must retain the later resume pointer.
             status = types.SimpleNamespace(stage=1, index=2, resume_stage=5, resume_index=7)
-            self.assertTrue(ns["_save_checkpoint"](checkpoint, identity, status, node))
+            self.assertTrue(ns["_save_checkpoint"](checkpoint, status))
             self.assertTrue(all(database_flags.values()))
             self.assertEqual(auto.enable_auto.call_args_list, [call(False), call(True)])
             self.assertEqual(ida.inf_set_pack_mode.call_args_list, [call(2), call(1)])
 
             record = json.loads(checkpoint.read_text())
-            self.assertEqual((record["stage"], record["index"]), (5, 7))
-            self.assertFalse(any(isinstance(value, list) for value in record.values()))
-            node.supstr.return_value = node.supset.call_args.args[1]
-            self.assertEqual(ns["_load_checkpoint"](checkpoint, identity, node), (5, 7))
-            node.supstr.return_value = "another-database"
-            with self.assertRaisesRegex(ValueError, "saved database"):
-                ns["_load_checkpoint"](checkpoint, identity, node)
-            with self.assertRaisesRegex(ValueError, "input data"):
-                ns["_load_checkpoint"](checkpoint, {**identity, "imagebase": 0}, node)
+            self.assertEqual(record, {"stage": 5, "index": 7})
+            self.assertEqual(ns["_load_checkpoint"](checkpoint), (5, 7))
             ns["ida_loader"].save_database.side_effect = None
-            # Save As may change the destination without invalidating the import state.
             moved_database = database.with_name("renamed.i64")
             loader.get_path.return_value = str(moved_database)
             loader.save_database.return_value = True
-            self.assertTrue(ns["_save_checkpoint"](checkpoint, identity, status, node))
+            self.assertTrue(ns["_save_checkpoint"](checkpoint, status))
             loader.save_database.assert_called_with(str(moved_database), 0)
             ns["ida_loader"].save_database.return_value = False
             before = checkpoint.read_bytes()
             auto.reset_mock()
             ida.reset_mock()
-            self.assertFalse(ns["_save_checkpoint"](checkpoint, identity, status, node))
+            self.assertFalse(ns["_save_checkpoint"](checkpoint, status))
             self.assertEqual(checkpoint.read_bytes(), before)
             self.assertEqual(auto.enable_auto.call_args_list, [call(False), call(True)])
             self.assertEqual(ida.inf_set_pack_mode.call_args_list, [call(2), call(1)])
@@ -271,79 +257,50 @@ class ScriptResourcesTests(unittest.TestCase):
             auto.reset_mock()
             ida.reset_mock()
             with self.assertRaisesRegex(OSError, "Cannot write database"):
-                ns["_save_checkpoint"](checkpoint, identity, status, node)
+                ns["_save_checkpoint"](checkpoint, status)
             self.assertEqual(checkpoint.read_bytes(), before)
             self.assertEqual(auto.enable_auto.call_args_list, [call(False), call(True)])
             self.assertEqual(ida.inf_set_pack_mode.call_args_list, [call(2), call(1)])
 
-            # A kernel/database reset during import must never overwrite the input database.
+            # An empty database must never overwrite the destination or checkpoint.
             ns["ida_loader"].save_database.reset_mock()
-            node.reset_mock()
             auto.reset_mock()
-            for field in ("segments", "imagebase", "input"):
-                with self.subTest(changed=field):
-                    segment.get_segm_qty.return_value = 0 if field == "segments" else 1
-                    nalt.get_imagebase.return_value = 0 if field == "imagebase" else 0x180000000
-                    nalt.retrieve_input_file_sha256.return_value = b"" if field == "input" else b"input"
-                    loader.get_path.return_value = str(moved_database)
-                    with self.assertRaisesRegex(ValueError, "active database changed"):
-                        ns["_save_checkpoint"](checkpoint, identity, status, node)
-                    self.assertEqual(checkpoint.read_bytes(), before)
-                    ns["ida_loader"].save_database.assert_not_called()
-                    node.supset.assert_not_called()
-                    auto.enable_auto.assert_not_called()
+            segment.get_segm_qty.return_value = 0
+            with self.assertRaisesRegex(ValueError, "empty database"):
+                ns["_save_checkpoint"](checkpoint, status)
+            self.assertEqual(checkpoint.read_bytes(), before)
+            ns["ida_loader"].save_database.assert_not_called()
+            auto.enable_auto.assert_not_called()
 
-    def test_terminal_resume_ignores_old_paths_and_script_hash_after_moving_files(self):
-        nalt = Mock()
-        nalt.get_imagebase.return_value = 0x180000000
-        nalt.retrieve_input_file_sha256.return_value = b"input"
-        loader = Mock(PATH_TYPE_IDB=1)
-        node = Mock()
-        node.supstr.return_value = "saved-marker"
-        ns = terminal_classes(ida_nalt=nalt, ida_loader=loader)
-        backend = Backend(True, False)
-        backend.import_type_header = True
+    def test_terminal_load_checkpoint_accepts_legacy_and_minimal_files_without_validation(self):
+        ns = terminal_classes()
         with tempfile.TemporaryDirectory() as directory:
-            original = Path(directory) / "original"
-            original.mkdir()
-            metadata_file = original / "%JSON_METADATA_RELATIVE_PATH%"
-            header_file = original / "%TYPE_HEADER_RELATIVE_PATH%"
-            metadata_file.write_text("{}")
-            header_file.write_text("struct Type {};")
-            script = original / "il2cpp_t.py"
-            script.write_text("original script")
-            ns["__file__"] = str(script)
-            backend.get_script_directory = lambda: original
-            identity, imports_header = ns["_checkpoint_identity"](backend)
-            self.assertTrue(imports_header)
-            legacy = {**identity, "database": str(original / "old.i64"), "script_sha256": "old-script-hash"}
-            legacy["metadata"] = {**identity["metadata"], "path": str(metadata_file)}
-            legacy["header"] = {**identity["header"], "path": str(header_file)}
-            checkpoint = original / "il2cpp_t.progress.json"
-            checkpoint.write_text(json.dumps(dict(version=1, identity=legacy, commit="saved-marker", stage=3, index=2)))
-
-            moved = Path(directory) / "moved"
-            original.rename(moved)
-            script = moved / "il2cpp_t.py"
-            script.write_text("edited script with different contents and length")
-            ns["__file__"] = str(script)
-            backend.get_script_directory = lambda: moved
-            loader.get_path.return_value = str(moved / "renamed.i64")
-            nalt.get_input_file_path.return_value = str(moved / "renamed.dll")
-            current, _ = ns["_checkpoint_identity"](backend)
-            checkpoint = moved / checkpoint.name
-            self.assertEqual(ns["_load_checkpoint"](checkpoint, current, node), (3, 2))
-            self.assertNotIn("database", current)
-            self.assertNotIn("script_sha256", current)
-            self.assertNotIn("path", current["metadata"])
-            self.assertNotIn("path", current["header"])
-            loader.get_path.assert_not_called()
-            nalt.get_input_file_path.assert_not_called()
-
-            record = json.loads(checkpoint.read_text())
-            record["identity"] = current
-            checkpoint.write_text(json.dumps(record))
-            self.assertEqual(ns["_load_checkpoint"](checkpoint, current, node), (3, 2))
+            checkpoint = Path(directory) / "il2cpp_t.progress.json"
+            self.assertIsNone(ns["_load_checkpoint"](checkpoint))
+            legacy = dict(
+                version=99,
+                identity=dict(
+                    database="other.i64",
+                    input_sha256="deadbeef",
+                    imagebase=0x1000,
+                    script_sha256="changed",
+                    metadata=dict(path="old.json", size=1, mtime_ns=2),
+                    header=dict(path="old.h", size=3, mtime_ns=4),
+                    settings=dict(apply_structures=False),
+                ),
+                commit="unmatched-marker",
+                stage=3,
+                index=2,
+            )
+            checkpoint.write_text(json.dumps(legacy))
+            self.assertEqual(ns["_load_checkpoint"](checkpoint), (3, 2))
+            checkpoint.write_text(json.dumps(dict(stage=4, index=9)))
+            self.assertEqual(ns["_load_checkpoint"](checkpoint), (4, 9))
+            for invalid in (dict(stage=-1, index=0), dict(stage=0, index=-1), dict(stage=True, index=0)):
+                with self.subTest(invalid=invalid):
+                    checkpoint.write_text(json.dumps(invalid))
+                    with self.assertRaisesRegex(ValueError, "Invalid checkpoint position"):
+                        ns["_load_checkpoint"](checkpoint)
 
     def test_terminal_q_unwinds_import_before_exit_and_failed_save_keeps_database_open(self):
         import sys
@@ -353,7 +310,7 @@ class ScriptResourcesTests(unittest.TestCase):
                 out = io.StringIO()
                 segment = Mock()
                 segment.get_segm_qty.return_value = 1
-                ns = terminal_classes(ida_netnode=Mock(), ida_pro=Mock(), ida_segment=segment)
+                ns = terminal_classes(ida_pro=Mock(), ida_segment=segment)
                 ns["__file__"] = str(Path(directory) / "il2cpp_t.py")
                 Path(directory, "%JSON_METADATA_RELATIVE_PATH%").write_text(json.dumps({"addressMap": metadata()}))
                 status = ns["TerminalStatusHandler"](out)
@@ -367,7 +324,7 @@ class ScriptResourcesTests(unittest.TestCase):
                 backend.on_finish = lambda: events.append("finish")
                 ns.update(_pick_stream=lambda: out, TerminalStatusHandler=lambda out: status,
                           TerminalDisassemblerInterface=lambda status: backend,
-                          _checkpoint_identity=lambda backend: ({}, False), _load_checkpoint=lambda *args: None)
+                          _load_checkpoint=lambda *args: None)
                 def save(*args):
                     self.assertEqual(events, ["start", "finish"])
                     self.assertEqual((status.stage, status.index), (1, 1))
@@ -400,18 +357,15 @@ class ScriptResourcesTests(unittest.TestCase):
     def test_terminal_empty_database_is_rejected_before_import_or_save(self):
         segment = Mock()
         segment.get_segm_qty.return_value = 0
-        ns = terminal_classes(ida_segment=segment, ida_netnode=Mock(), ida_pro=Mock())
+        ns = terminal_classes(ida_segment=segment, ida_pro=Mock())
         ns["__file__"] = "il2cpp_t.py"
         out = io.StringIO()
         ns["_pick_stream"] = lambda: out
-        ns["_checkpoint_identity"] = Mock()
         ns["_save_checkpoint"] = Mock()
         with patch.object(ns["TerminalDisassemblerInterface"], "on_start") as start:
             self.assertIsNone(ns["run_terminal"]())
         self.assertIn("empty database", out.getvalue())
         start.assert_not_called()
-        ns["ida_netnode"].netnode.assert_not_called()
-        ns["_checkpoint_identity"].assert_not_called()
         ns["_save_checkpoint"].assert_not_called()
         ns["ida_pro"].qexit.assert_not_called()
 

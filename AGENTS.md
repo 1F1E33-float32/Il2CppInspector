@@ -52,7 +52,7 @@
 - 只负责命令行解析、插件列表与终端阶段进度；加载、建模与输出调度调用 Common 的 `AnalysisRunner`。
 - 自动识别插件有歧义（多个插件同时匹配）时列出候选并要求显式传入 `--game <GameId>`；显式指定 `--game` 但无匹配或文件不匹配时直接报错退出。
 - 输出目录布局：`DummyDll/`；每个脚本目标一个 `Script_<target>/`（`il2cpp.py`、`il2cpp.json`，未选 Debug 时还有 `il2cpp.h`），头文件与 JSON 只生成一次，其余目标目录复制；Debug 在根目录写 `<binary>.pdb` 或嵌入 DWARF 的二进制。未选目标的流式导出插件仍在根目录写 `il2cpp.h` 与 `il2cpp.json`。
-- `-t IDA` 在 `Script_IDA/` 中同时输出 GUI 版 `il2cpp.py` 和 idat 终端版 `il2cpp_t.py`。终端版依赖 tqdm，支持双行进度、按 q 保存退出，以及通过脚本旁的 `.progress.json` 恢复匹配数据库中的顺序进度。
+- `-t IDA` 在 `Script_IDA/` 中同时输出 GUI 版 `il2cpp.py` 和 idat 终端版 `il2cpp_t.py`。终端版依赖 tqdm，支持双行进度、按 q 保存退出，以及直接从脚本旁的 `.progress.json` 恢复顺序进度（不做身份或数据库标记校验）。
 - `--json-progress` 保留为命令行自动化输出：每行一个 progress/status JSON；`--list-games` 输出 GameId，与该选项同用时附带输入需求。GUI 不依赖这些命令行选项。
 
 ### 3.2 `src/Common/Il2CppInspector.Common`

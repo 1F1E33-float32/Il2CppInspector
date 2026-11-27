@@ -3,12 +3,10 @@ import contextlib
 import sys
 import time
 import traceback
-import uuid
 from pathlib import Path
 
 import ida_auto
 import ida_loader
-import ida_netnode
 from tqdm import tqdm
 
 
@@ -219,49 +217,10 @@ class TerminalScriptContext(ScriptContext):
         return self._status.index
 
 
-def _file_identity(path):
-    stat = Path(path).stat()
-    return dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns)
-
-
-def _checkpoint_identity(backend):
-    directory = Path(backend.get_script_directory())
-    header = "%TYPE_HEADER_RELATIVE_PATH%"
-    imports_header = bool(
-        header and backend.apply_structures and backend.import_type_header
-        and not backend.function_boundaries_only
-    )
-    identity = dict(
-        input_sha256=(ida_nalt.retrieve_input_file_sha256() or b"").hex(),
-        imagebase=ida_nalt.get_imagebase(),
-        metadata=_file_identity(directory / "%JSON_METADATA_RELATIVE_PATH%"),
-        header=_file_identity(directory / header) if imports_header else None,
-        settings=dict(
-            function_boundaries_only=backend.function_boundaries_only,
-            apply_structures=backend.apply_structures,
-            import_type_header=backend.import_type_header,
-            supports_fake_string_segment=backend.supports_fake_string_segment,
-        ),
-    )
-    return identity, imports_header
-
-
-def _load_checkpoint(path, identity, node):
+def _load_checkpoint(path):
     if not path.exists():
         return None
     record = json.loads(path.read_text(encoding="utf-8"))
-    saved_identity = record.get("identity")
-    if isinstance(saved_identity, dict):
-        # Older checkpoints included paths and the generated script hash. These no longer constrain resume.
-        saved_identity.pop("database", None)
-        saved_identity.pop("script_sha256", None)
-        for name in ("metadata", "header"):
-            if isinstance(saved_identity.get(name), dict):
-                saved_identity[name].pop("path", None)
-    if record.get("version") != 1 or saved_identity != identity:
-        raise ValueError("Checkpoint does not match the input data, image base, or options.")
-    if record.get("commit") != node.supstr(0):
-        raise ValueError("Checkpoint does not match the saved database. Reopen its matching database before resuming.")
     stage, index = record["stage"], record["index"]
     if type(stage) is not int or type(index) is not int or stage < 0 or index < 0:
         raise ValueError("Invalid checkpoint position.")
@@ -269,14 +228,10 @@ def _load_checkpoint(path, identity, node):
     return stage, index
 
 
-def _save_checkpoint(path, identity, status, node):
+def _save_checkpoint(path, status):
     destination = Path(ida_loader.get_path(ida_loader.PATH_TYPE_IDB))
-    if (
-        ida_segment.get_segm_qty() == 0
-        or ida_nalt.get_imagebase() != identity["imagebase"]
-        or (ida_nalt.retrieve_input_file_sha256() or b"").hex() != identity["input_sha256"]
-    ):
-        raise ValueError("The active database changed during import; refusing to overwrite the database or checkpoint.")
+    if ida_segment.get_segm_qty() == 0:
+        raise ValueError("Cannot save an empty database; refusing to overwrite the database or checkpoint.")
     # SDK save_database: flags=0 uses the current database flags. Temporarily
     # disable backups and keep live database components available for cleanup.
     database_flags = {
@@ -288,9 +243,6 @@ def _save_checkpoint(path, identity, status, node):
     try:
         for flag in database_flags:
             ida_loader.set_database_flag(flag, False)
-        commit = uuid.uuid4().hex
-        if not node.supset(0, commit):
-            raise RuntimeError("Cannot write checkpoint marker to the database.")
         print(f"Saving compressed database: {destination}")
         if not ida_loader.save_database(str(destination), 0):
             print("Save failed. Database remains open; the checkpoint JSON was not advanced.")
@@ -303,11 +255,8 @@ def _save_checkpoint(path, identity, status, node):
     stage, index = max(0, status.stage), status.index
     if status.stage < status.resume_stage:
         stage, index = status.resume_stage, status.resume_index
-    record = dict(
-        version=1, identity=identity, commit=commit,
-        stage=stage, index=index,
-    )
-    # Commit JSON only after the matching database has reached disk.
+    record = dict(stage=stage, index=index)
+    # Commit JSON only after the database has reached disk.
     temporary = path.with_name(path.name + ".tmp")
     with temporary.open("w", encoding="utf-8", newline="\n") as stream:
         json.dump(record, stream, ensure_ascii=False, indent=2)
@@ -328,20 +277,22 @@ def run_terminal():
         backend = TerminalDisassemblerInterface(status)
         context = TerminalScriptContext(backend, status)
         checkpoint = Path(__file__).with_suffix(".progress.json")
-        # Reject incompatible checkpoints before touching types or functions.
         try:
             if ida_segment.get_segm_qty() == 0:
                 raise ValueError(
                     "Cannot import into an empty database. Open the binary or its existing database before running the script; do not use -t."
                 )
-            identity, imports_header = _checkpoint_identity(backend)
-            node = ida_netnode.netnode("$ il2cpp terminal checkpoint", 0, True)
-            resume = _load_checkpoint(checkpoint, identity, node)
+            resume = _load_checkpoint(checkpoint)
         except Exception:
             traceback.print_exc(file=out)
             return
         if resume is not None:
             status.resume_stage, status.resume_index = resume
+        header = "%TYPE_HEADER_RELATIVE_PATH%"
+        imports_header = bool(
+            header and backend.apply_structures and backend.import_type_header
+            and not backend.function_boundaries_only
+        )
         started = time.monotonic()
         backend_started = False
         exit_code = 0
@@ -378,7 +329,7 @@ def run_terminal():
             finally:
                 status.shutdown()
         try:
-            saved = _save_checkpoint(checkpoint, identity, status, node)
+            saved = _save_checkpoint(checkpoint, status)
         except Exception:
             traceback.print_exc(file=out)
             print("Save did not finish. Database remains open.")
