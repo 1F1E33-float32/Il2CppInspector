@@ -13,7 +13,7 @@ namespace Il2CppInspector.GUI.Views;
 
 internal sealed partial class MainWindow
 {
-    private ScrollArea _detailsScroll;
+    private ScrollViewer _detailsScroll;
     private StackPanel _stages;
     private TextBlock _status;
     private SelectableTextBlock _jobError;
@@ -82,7 +82,7 @@ internal sealed partial class MainWindow
             Spacing = 12,
             Children = { paths, _stages, _status, _jobError },
         };
-        _detailsScroll = new(body);
+        _detailsScroll = Ui.Scroll(body);
         Grid.SetRow(_detailsScroll, 1);
         column.Children.Add(_detailsScroll);
         _details.Child = column;
@@ -95,8 +95,7 @@ internal sealed partial class MainWindow
         var job = _selected;
         if (job is null)
             return;
-        var viewer = _detailsScroll.Viewer;
-        var following = viewer.Extent.Height - viewer.Viewport.Height - viewer.Offset.Y < 32;
+        var following = _detailsScroll.Extent.Height - _detailsScroll.Viewport.Height - _detailsScroll.Offset.Y < 32;
         while (_stages.Children.Count < job.Stages.Count)
             _stages.Children.Add(new StageBlock());
         for (var index = 0; index < job.Stages.Count; index++)
@@ -121,13 +120,13 @@ internal sealed partial class MainWindow
 
     private void FollowDetails()
     {
-        ScrollArea scroll = _detailsScroll;
+        ScrollViewer scroll = _detailsScroll;
         // Layout must include newly appended stages before the final scroll offset is calculated.
         Dispatcher.UIThread.Post(
             () =>
             {
                 if (scroll == _detailsScroll)
-                    scroll.Viewer.ScrollToEnd();
+                    scroll.ScrollToEnd();
             },
             DispatcherPriority.Loaded
         );

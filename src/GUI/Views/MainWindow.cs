@@ -64,7 +64,7 @@ internal sealed partial class MainWindow : Window
         {
             BorderBrush = Palette.Separator,
             BorderThickness = new Thickness(0, 0, 1, 0),
-            Child = new ScrollArea(_taskList),
+            Child = Ui.Scroll(_taskList),
         };
         Grid.SetColumn(tasks, 1);
         columns.Children.Add(tasks);
@@ -166,7 +166,7 @@ internal sealed partial class MainWindow : Window
             Background = Brush.Parse("#05FFFFFF"),
             BorderBrush = Palette.Separator,
             BorderThickness = new Thickness(0, 0, 1, 0),
-            Child = new ScrollArea(_launcherContent),
+            Child = Ui.Scroll(_launcherContent),
         };
     }
 

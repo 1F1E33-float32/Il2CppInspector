@@ -15,7 +15,6 @@ internal static class Palette
     internal static readonly IBrush AccentSoft = Brush.Parse("#290A84FF");
     internal static readonly IBrush OnAccentSecondary = Brush.Parse("#C7FFFFFF");
     internal static readonly IBrush OnAccentTrack = Brush.Parse("#40FFFFFF");
-    internal static readonly IBrush ScrollThumb = Brush.Parse("#33FFFFFF");
     internal static readonly IBrush Danger = Brush.Parse("#FF453A");
     internal static readonly IBrush DangerText = Brush.Parse("#FF8A82");
     internal static readonly IBrush Success = Brush.Parse("#30D158");

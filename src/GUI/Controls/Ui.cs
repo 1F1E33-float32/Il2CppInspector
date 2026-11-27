@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Il2CppInspector.GUI.Theme;
@@ -53,4 +54,13 @@ internal static class Ui
         };
         return input;
     }
+
+    internal static ScrollViewer Scroll(Control content, bool chain = true) =>
+        new()
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            IsScrollChainingEnabled = chain,
+        };
 }

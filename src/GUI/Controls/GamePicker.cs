@@ -110,7 +110,7 @@ internal sealed class GamePicker : Border
                 StackPanel rows = new();
                 Grid body = new() { RowDefinitions = new RowDefinitions("26,*") };
                 body.Children.Add(Header(Titles[depth]));
-                ScrollArea scroll = new(rows);
+                ScrollViewer scroll = Ui.Scroll(rows, chain: false);
                 Grid.SetRow(scroll, 1);
                 body.Children.Add(scroll);
                 Border surface = new()
