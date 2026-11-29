@@ -20,6 +20,9 @@ namespace Il2CppInspector.Plugins
 
         /// <summary>Required files, including startup metadata that can be found beside the metadata file.</summary>
         public virtual GamePluginInputs RequiredInputs => GamePluginInputs.Binary | GamePluginInputs.Metadata;
+
+        /// <summary>Whether automatic plugin discovery considers this plugin when no --game is specified.</summary>
+        public virtual bool AutoDetect => true;
         public virtual string StartupMetadataFileName => null;
         public virtual bool StreamExports => false;
         public virtual UnityVersion DefaultUnityVersion => null;
@@ -36,6 +39,16 @@ namespace Il2CppInspector.Plugins
         protected static ImmutableArray<int> DetectMetadataVersions(Stream binary, ReadOnlySpan<byte> metadata, LoadOptions options = null) =>
             MetadataVersionDetector.Detect(binary, metadata, options);
 
+        /// <summary>
+        /// Detects final/patch metadata header versions using an already-loaded binary image, avoiding reloading
+        /// or reprocessing relocations while preserving the image's version and stream position.
+        /// </summary>
+        protected static ImmutableArray<int> DetectMetadataVersions(
+            IFileFormatStream binary,
+            ReadOnlySpan<byte> metadata,
+            LoadOptions options = null
+        ) => MetadataVersionDetector.Detect(binary, metadata, options);
+
         public abstract bool Matches(ReadOnlySpan<byte> metadata);
 
         /// <summary>Matches a borrowed binary stream when metadata is embedded in the image.</summary>
@@ -48,6 +61,14 @@ namespace Il2CppInspector.Plugins
             LoadOptions options,
             EventHandler<string> status
         );
+
+        internal virtual List<Il2CppInspector> LoadAll(
+            Stream binary,
+            byte[] metadata,
+            byte[] startupMetadata,
+            LoadOptions options,
+            EventHandler<string> status
+        ) => [Load(binary, metadata, startupMetadata, options, status)];
 
         public virtual UnityHeaders GetHeaders() => throw new NotSupportedException($"{GameId} uses the stock IL2CPP pipeline.");
 

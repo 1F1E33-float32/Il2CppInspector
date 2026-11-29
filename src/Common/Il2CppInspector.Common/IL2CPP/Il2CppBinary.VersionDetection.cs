@@ -12,6 +12,7 @@ public abstract partial class Il2CppBinary
     {
         foreach (var strategy in image.TryNextLoadStrategy())
         {
+            AnalysisLog.CheckCancellation();
             var binary = LoadImpl(strategy, null);
             binary._validatingMetadataVersion = true;
             if (binary.FindRegistrationStructs(metadata))

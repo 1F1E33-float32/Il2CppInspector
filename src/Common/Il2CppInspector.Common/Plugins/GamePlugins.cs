@@ -40,7 +40,7 @@ namespace Il2CppInspector.Plugins
             List<GamePlugin> matches = [];
             foreach (var plugin in Installed)
             {
-                if (Matches(plugin, binary, metadata))
+                if (plugin.AutoDetect && Matches(plugin, binary, metadata))
                 {
                     matches.Add(plugin);
                 }

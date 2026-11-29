@@ -469,16 +469,13 @@ namespace Il2CppInspector
             }
             if (selectedPlugin != null)
             {
-                return
-                [
-                    selectedPlugin.Load(
-                        binaryStream,
-                        selectedPlugin.RequiredInputs.HasFlag(Plugins.GamePluginInputs.Metadata) ? metadataData : [],
-                        selectedPlugin.RequiredInputs.HasFlag(Plugins.GamePluginInputs.StartupMetadata) ? startupMetadataStream?.ToArray() : null,
-                        loadOptions,
-                        statusCallback
-                    ),
-                ];
+                return selectedPlugin.LoadAll(
+                    binaryStream,
+                    selectedPlugin.RequiredInputs.HasFlag(Plugins.GamePluginInputs.Metadata) ? metadataData : [],
+                    selectedPlugin.RequiredInputs.HasFlag(Plugins.GamePluginInputs.StartupMetadata) ? startupMetadataStream?.ToArray() : null,
+                    loadOptions,
+                    statusCallback
+                );
             }
 
             var metadata = Metadata.FromStream(metadataStream, statusCallback);

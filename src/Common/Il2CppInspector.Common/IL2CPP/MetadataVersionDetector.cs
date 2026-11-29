@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Immutable;
+using Bin2Object;
 using Il2CppInspector.Cpp.UnityHeaders;
 using Il2CppInspector.Next.Metadata;
 using VersionedSerialization;
@@ -17,92 +18,300 @@ internal static partial class MetadataVersionDetector
         .OrderBy(static layout => layout.Major)
         .ToArray();
 
+    private readonly record struct VersionMatch(int Version, Metadata Metadata, (Il2CppBinary Binary, StructVersion ImageVersion)[] Binaries);
+
+    internal static bool HasKnownHeaderSize(int headerSize) => Layouts.Any(layout => layout.HeaderSize == headerSize);
+
     internal static ImmutableArray<int> Detect(Stream binary, ReadOnlySpan<byte> metadata, LoadOptions options)
     {
         if (!binary.CanRead || !binary.CanSeek)
             throw new ArgumentException("Metadata version detection requires a readable, seekable binary stream.", nameof(binary));
+        var cancellation = options?.CancellationToken ?? default;
+        var position = binary.Position;
+        var candidates = ParseMetadataCandidates(metadata, cancellation);
+        if (candidates.Count == 0)
+            return [];
+
+        LoadOptions probeOptions = new() { ImageBase = options?.ImageBase ?? 0, CancellationToken = cancellation };
+        IFileFormatStream loaded = null;
+        IFileFormatStream[] images = [];
+        List<VersionMatch> matches = [];
+        try
+        {
+            loaded = FileFormatStream.Load(binary, probeOptions);
+            if (loaded is null)
+                return [];
+            images = [.. loaded.Images];
+            matches = ProbeCandidates(images, candidates, cancellation);
+            return [.. matches.Select(static match => match.Version)];
+        }
+        catch (Exception ex) when (loaded is null && IsTrialException(ex))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            AnalysisLog.WriteLine($"Metadata version detection could not load binary: {ex.Message}");
+            return [];
+        }
+        finally
+        {
+            foreach (var (_, candidate) in candidates)
+                candidate?.Dispose();
+            foreach (var match in matches)
+                match.Metadata.Dispose();
+            DisposeImages(loaded, images);
+            binary.Position = position;
+        }
+    }
+
+    internal static ImmutableArray<int> Detect(IFileFormatStream binary, ReadOnlySpan<byte> metadata, LoadOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(binary);
+        var cancellation = options?.CancellationToken ?? default;
+        var candidates = ParseMetadataCandidates(metadata, cancellation);
+        if (candidates.Count == 0)
+            return [];
+
+        var savedVersion = binary.Version;
+        var savedPosition = binary.Position;
+        IFileFormatStream[] images = [];
+        List<VersionMatch> matches = [];
+        try
+        {
+            images = [.. binary.Images];
+            matches = ProbeCandidates(images, candidates, cancellation);
+            return [.. matches.Select(static match => match.Version)];
+        }
+        finally
+        {
+            foreach (var (_, candidate) in candidates)
+                candidate?.Dispose();
+            foreach (var match in matches)
+                match.Metadata.Dispose();
+            foreach (var image in images.Distinct())
+                if (!ReferenceEquals(image, binary))
+                    ((IDisposable)image).Dispose();
+            binary.Version = savedVersion;
+            binary.Position = savedPosition;
+        }
+    }
+
+    internal static List<Il2CppInspector> Load(
+        Stream binary,
+        ReadOnlySpan<byte> metadata,
+        int preferredVersion,
+        LoadOptions options,
+        EventHandler<string> status,
+        object statusSender = null
+    )
+    {
+        if (!binary.CanRead || !binary.CanSeek)
+            throw new ArgumentException("Metadata version detection requires a readable, seekable binary stream.", nameof(binary));
+        var cancellation = options?.CancellationToken ?? default;
+        var candidates = ParseMetadataCandidates(metadata, cancellation);
+        if (candidates.Count == 0)
+            throw new InvalidDataException("No supported metadata version matches the metadata and binary.");
+
+        IFileFormatStream loaded = null;
+        IFileFormatStream[] images = [];
+        List<VersionMatch> matches = [];
+        Metadata winnerMetadata = null;
+        List<Il2CppInspector> results = [];
+        try
+        {
+            loaded = FileFormatStream.Load(binary, options, status) ?? throw new NotSupportedException("Unsupported executable file format.");
+            images = [.. loaded.Images];
+
+            status?.Invoke(statusSender, "Detecting metadata version");
+            matches = ProbeCandidates(images, candidates, cancellation);
+
+            VersionMatch winner;
+            if (matches.Count == 0)
+                throw new InvalidDataException("No supported metadata version matches the metadata and binary.");
+            if (matches.Count == 1)
+                winner = matches[0];
+            else if (matches.FindIndex(match => match.Version == preferredVersion) is var preferred && preferred >= 0)
+                winner = matches[preferred];
+            else
+                throw new NotSupportedException(
+                    $"Metadata version is ambiguous; matching versions: {string.Join(", ", matches.Select(static match => match.Version))}."
+                );
+
+            winnerMetadata = winner.Metadata;
+            foreach (var match in matches)
+                if (!ReferenceEquals(match.Metadata, winnerMetadata))
+                    match.Metadata.Dispose();
+            matches.Clear();
+
+            status?.Invoke(statusSender, $"Detected metadata version {winner.Version}");
+            AnalysisLog.WriteLine("Detected metadata version " + winnerMetadata.Version);
+            foreach (var (native, imageVersion) in winner.Binaries)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var image = native.Image;
+                image.Version = imageVersion;
+                AnalysisLog.WriteLine("Container format: " + image.Format);
+                AnalysisLog.WriteLine("Container endianness: " + ((BinaryObjectStream)image).Endianness);
+                AnalysisLog.WriteLine($"Architecture word size: {image.Bits}-bit");
+                AnalysisLog.WriteLine("Instruction set: " + image.Arch);
+                AnalysisLog.WriteLine($"Global offset: 0x{image.GlobalOffset:X16}");
+                AnalysisLog.WriteLine("IL2CPP binary version " + image.Version);
+                results.Add(new Il2CppInspector(native, winnerMetadata));
+            }
+
+            if (results.All(result => !ReferenceEquals(result.BinaryImage, loaded)))
+                ((IDisposable)loaded).Dispose();
+            return results;
+        }
+        catch
+        {
+            foreach (var (_, candidate) in candidates)
+                candidate?.Dispose();
+            foreach (var match in matches)
+                match.Metadata.Dispose();
+            winnerMetadata?.Dispose();
+            DisposeImages(loaded, images);
+            throw;
+        }
+    }
+
+    private static List<(int Version, Metadata Metadata)> ParseMetadataCandidates(ReadOnlySpan<byte> metadata, CancellationToken cancellation)
+    {
         if (metadata.Length < 12 || ReadInt(metadata, 0) != Il2CppGlobalMetadataHeader.ExpectedSanity)
             throw new InvalidDataException("Metadata version detection requires an intact global-metadata.dat header with sanity 0xFAB11BAF.");
 
-        var cancellation = options?.CancellationToken ?? default;
         cancellation.ThrowIfCancellationRequested();
-        var position = binary.Position;
-        var matches = ImmutableArray.CreateBuilder<int>();
         var headerSize = ReadInt(metadata, 8);
-        var candidates = Layouts.Where(layout => layout.HeaderSize == headerSize).ToArray();
-        if (candidates.Length == 0)
+        var layouts = Layouts.Where(layout => layout.HeaderSize == headerSize).ToArray();
+        if (layouts.Length == 0)
             return [];
+
         var copy = metadata.ToArray();
+        List<(int Version, Metadata Metadata)> candidates = [];
         try
         {
-            foreach (var layout in candidates)
+            foreach (var layout in layouts)
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (!ValidateSections(metadata, layout.Version, headerSize))
                     continue;
                 BinaryPrimitives.WriteInt32LittleEndian(copy.AsSpan(4), layout.Version);
+                Metadata candidate = null;
                 try
                 {
                     using var log = new AnalysisLog(null, cancellation);
                     using var input = new MemoryStream(copy, writable: false);
-                    using var candidate = Metadata.FromStream(input);
+                    candidate = Metadata.FromStream(input);
                     if (!ValidateMetadata(candidate))
                         throw new InvalidDataException("Metadata record sizes, indices or ownership ranges do not match.");
-
-                    // Reload per candidate: relocations, alternate loading strategies and registration scanning may mutate an image.
-                    var loaded = FileFormatStream.Load(binary, options);
-                    if (loaded is null)
-                        throw new NotSupportedException("Metadata version detection requires a supported executable file format.");
-                    var images = loaded.Images.ToArray();
-                    try
-                    {
-                        var valid = images.Length > 0;
-                        foreach (var image in images)
-                        {
-                            cancellation.ThrowIfCancellationRequested();
-                            var decoded = Il2CppBinary.LoadForMetadataVersionDetection(image, candidate);
-                            if (decoded is null || !ValidateBinary(candidate, decoded))
-                            {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if (valid)
-                            matches.Add(layout.Version);
-                    }
-                    finally
-                    {
-                        foreach (var image in images.Distinct())
-                            if (!ReferenceEquals(image, loaded))
-                                ((IDisposable)image).Dispose();
-                        ((IDisposable)loaded).Dispose();
-                    }
+                    candidates.Add((layout.Version, candidate));
+                    candidate = null;
                 }
-                catch (Exception ex)
-                    when (ex
-                            is InvalidDataException
-                                or EndOfStreamException
-                                or NotSupportedException
-                                or InvalidOperationException
-                                or ArgumentException
-                                or IndexOutOfRangeException
-                                or KeyNotFoundException
-                                or OverflowException
-                                or FormatException
-                    )
+                catch (Exception ex) when (IsTrialException(ex))
                 {
-                    // A trial layout can fail anywhere in a stock reader. Cancellation and I/O failures still reach the plugin.
+                    candidate?.Dispose();
                     cancellation.ThrowIfCancellationRequested();
                     AnalysisLog.WriteLine($"Metadata version candidate {layout.Version} rejected: {ex.Message}");
                 }
+                catch
+                {
+                    candidate?.Dispose();
+                    throw;
+                }
             }
+            return candidates;
+        }
+        catch
+        {
+            foreach (var (_, candidate) in candidates)
+                candidate.Dispose();
+            throw;
+        }
+    }
+
+    private static List<VersionMatch> ProbeCandidates(
+        IFileFormatStream[] images,
+        List<(int Version, Metadata Metadata)> candidates,
+        CancellationToken cancellation
+    )
+    {
+        List<VersionMatch> matches = [];
+        try
+        {
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var (version, candidate) = candidates[i];
+                candidates[i] = default;
+                var keep = false;
+                try
+                {
+                    using var log = new AnalysisLog(null, cancellation);
+                    if (images.Length == 0)
+                        continue;
+                    var decodedImages = new (Il2CppBinary Binary, StructVersion ImageVersion)[images.Length];
+                    var valid = true;
+                    for (var j = 0; j < images.Length; j++)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        var decoded = Il2CppBinary.LoadForMetadataVersionDetection(images[j], candidate);
+                        if (decoded is null || !ValidateBinary(candidate, decoded))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        decodedImages[j] = (decoded, decoded.Image.Version);
+                    }
+                    if (valid)
+                    {
+                        matches.Add(new(version, candidate, decodedImages));
+                        keep = true;
+                    }
+                }
+                catch (Exception ex) when (IsTrialException(ex))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    AnalysisLog.WriteLine($"Metadata version candidate {version} rejected: {ex.Message}");
+                }
+                finally
+                {
+                    if (!keep)
+                        candidate.Dispose();
+                }
+            }
+            return matches;
+        }
+        catch
+        {
+            foreach (var (_, candidate) in candidates)
+                candidate?.Dispose();
+            foreach (var match in matches)
+                match.Metadata.Dispose();
+            throw;
         }
         finally
         {
-            binary.Position = position;
+            candidates.Clear();
         }
-        return matches.ToImmutable();
     }
+
+    private static void DisposeImages(IFileFormatStream loaded, IFileFormatStream[] images)
+    {
+        foreach (var image in images.Distinct())
+            if (!ReferenceEquals(image, loaded))
+                ((IDisposable)image).Dispose();
+        ((IDisposable)loaded)?.Dispose();
+    }
+
+    private static bool IsTrialException(Exception ex) =>
+        ex
+            is InvalidDataException
+                or EndOfStreamException
+                or NotSupportedException
+                or InvalidOperationException
+                or ArgumentException
+                or IndexOutOfRangeException
+                or KeyNotFoundException
+                or OverflowException
+                or FormatException;
 
     private static int ReadInt(ReadOnlySpan<byte> bytes, int offset) => BinaryPrimitives.ReadInt32LittleEndian(bytes[offset..]);
 

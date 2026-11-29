@@ -40,6 +40,7 @@ internal static class GameSampleTests
             "GameAssembly.dll",
             "types=91478 methods=574771 fields=323675 params=789641 literals=52412 typeRefs=251351 methodSpecs=665889 usages=312697 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x126 MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80"
         ),
+        ["Generic_xx_All_x.x.x"] = ("GameAssembly.dll", null),
         ["Genshin_CN_Windows_7.1.0"] = (
             "YuanShen.exe",
             "types=88902 methods=733442 fields=440172 params=548400 literals=86108 typeRefs=683568 methodSpecs=570843 usages=378720 attributes=74864 Il2CppClass=0xD8 Il2CppClass.static_fields=0x78 Il2CppClass.vtable_count=0xBE MethodInfo=0x38 MethodInfo.flags=0x28 Il2CppCodeRegistration=0xA8 Il2CppMetadataRegistration=0x108"

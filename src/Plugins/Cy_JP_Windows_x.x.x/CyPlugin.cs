@@ -32,7 +32,7 @@ public sealed class CyPlugin : GamePlugin
             status?.Invoke(this, "Recovering Cy embedded metadata");
             var (data, address) = CyMetadata.Recover(image, options);
             status?.Invoke(this, "Detecting Cy metadata version");
-            var versions = DetectMetadataVersions((Stream)image, data, options);
+            var versions = DetectMetadataVersions(image, data, options);
             if (versions.Length == 0)
                 throw new InvalidDataException("No supported metadata version matches the recovered Cy metadata and GameAssembly.dll.");
             if (versions.Length != 1)
