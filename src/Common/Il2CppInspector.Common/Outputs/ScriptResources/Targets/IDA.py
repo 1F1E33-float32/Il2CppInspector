@@ -9,6 +9,7 @@ import ida_ida
 import ida_ua
 import ida_segment
 import ida_funcs
+import ida_loader
 import ida_xref
 import ida_pro
 import itertools
@@ -55,6 +56,17 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
     _cached_genflags: int
     _skip_function_creation: bool
     _is_32_bit: bool
+
+    def resolve_wasm_address(self, address: int, code_base: int) -> int:
+        if address >= code_base:
+            mapped = ida_loader.get_fileregion_ea(address - code_base)
+            if mapped == ida_idaapi.BADADDR:
+                raise ValueError("WebAssembly code offset is not mapped in the IDA database")
+            return mapped
+        linear = ida_segment.get_segm_by_name("linmem")
+        if linear is None or address >= linear.end_ea - linear.start_ea:
+            raise ValueError("WebAssembly linear-memory address is not mapped in IDA's linmem segment")
+        return linear.start_ea + address
 
     def __init__(self, status: BaseStatusHandler):
         self._status = status
@@ -143,9 +155,9 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
         if self._skip_function_creation:
             return
 
-        ida_bytes.del_items(
-            address, ida_bytes.DELIT_SIMPLE, 12
-        )  # Undefine x bytes which should hopefully be enough for the first instruction
+        # A Wasm body can be shorter than a native instruction; do not erase the next body/header.
+        size = min(12, end - address) if end is not None and end > address else 12
+        ida_bytes.del_items(address, ida_bytes.DELIT_SIMPLE, size)
         ida_ua.create_insn(address)  # Create instruction at start
         if not ida_funcs.add_func(
             address, end if end is not None else ida_idaapi.BADADDR

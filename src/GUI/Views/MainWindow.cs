@@ -19,7 +19,7 @@ internal sealed partial class MainWindow : Window
     private static readonly string[] Targets = ["IDA", "Ghidra", "BinaryNinja", "Debug"];
     private readonly bool[] _targets = new bool[4];
     private readonly GamePicker _picker = new();
-    private readonly TextBox _binary = Ui.Input("GameAssembly.dll or libil2cpp.so");
+    private readonly TextBox _binary = Ui.Input("GameAssembly.dll, libil2cpp.so or .wasm");
     private readonly TextBox _metadata = Ui.Input("global-metadata.dat");
     private readonly TextBox _output = Ui.Input("Output directory");
     private readonly TextBox _startup = Ui.Input("Detected beside the metadata file");

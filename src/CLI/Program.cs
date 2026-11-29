@@ -193,6 +193,7 @@ Usage:
 
 Options:
   -i, --bin <file>          IL2CPP binary file (required by the selected plugin)
+                            Supports PE, ELF, Mach-O, NSO and WebAssembly (.wasm)
   -m, --metadata <file>     global-metadata.dat file (ignored by embedded-metadata plugins)
   -o, --output <dir>        Output directory (default: output)
   -t, --target <t>          Output target: IDA, BinaryNinja, Ghidra, Debug
@@ -201,6 +202,7 @@ Options:
                             --script-target remains an alias
                             Debug: PE -> PDB (x64); ELF/Mach-O -> DWARF
                             DWARF supports little-endian x86/x64/ARM/ARM64 images
+                            WebAssembly: DummyDll and IDA scripts/types/JSON; no Debug
       --startup-metadata <f> Plugin startup metadata (auto-detected beside metadata)
                             Unused input files are ignored according to the plugin
       --game <id>           Game plugin: NAME_REGION_PLATFORM_VERSION

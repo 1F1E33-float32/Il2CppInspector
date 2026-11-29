@@ -118,6 +118,34 @@ def terminal_classes(**globals):
 
 
 class ScriptResourcesTests(unittest.TestCase):
+    def test_wasm_ida_addresses_and_exact_function_boundaries(self):
+        loader, segments = Mock(), Mock()
+        loader.get_fileregion_ea.side_effect = lambda offset: 0x8000 + offset
+        segments.get_segm_by_name.return_value = types.SimpleNamespace(start_ea=0x20000, end_ea=0x30000)
+        ns = target_classes("IDA", ida_loader=loader, ida_segment=segments)
+        backend = ns["IDADisassemblerInterface"](Mock())
+        backend.function_boundaries_only = True
+        backend.define_function = Mock()
+        context = ns["ScriptContext"](backend, Mock(spec=BASE["BaseStatusHandler"]))
+        context.process_metadata({
+            "wasmCodeAddressBase": "0x100000000",
+            "functionAddresses": ["0x100000080", "0x0", "0x100000040"],
+            "functionEndAddresses": {"0x100000040": "0x100000043", "0x100000080": "0x100000089"},
+        })
+        self.assertEqual(backend.define_function.call_args_list, [call(0x8040, 0x8043), call(0x8080, 0x8089)])
+        self.assertEqual(context.parse_address({"virtualAddress": "0x400"}), 0x20400)
+        self.assertEqual(context.from_hex("0x0"), 0)
+        self.assertEqual(loader.get_fileregion_ea.call_args_list, [call(0x40), call(0x80)])
+        loader.get_fileregion_ea.side_effect = None
+        loader.get_fileregion_ea.return_value = BADADDR
+        with self.assertRaisesRegex(ValueError, "code offset"):
+            context.from_hex("0x100000100")
+        with self.assertRaisesRegex(ValueError, "linear-memory"):
+            context.from_hex("0x10000")
+        segments.get_segm_by_name.return_value = None
+        with self.assertRaisesRegex(ValueError, "linmem"):
+            context.from_hex("0x400")
+
     def test_terminal_resume_at_every_item_preserves_metadata_and_utf8_offsets(self):
         ns = terminal_classes()
         for legacy, fake, enabled, boundaries_only in (

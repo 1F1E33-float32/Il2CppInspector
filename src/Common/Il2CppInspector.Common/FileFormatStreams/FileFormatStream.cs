@@ -449,6 +449,8 @@ namespace Il2CppInspector
 
         public ulong[] ReadMappedUWordArray(ulong uiAddr, int count)
         {
+            if (count == 0)
+                return [];
             Position = MapVATR(uiAddr);
             var arr = new ulong[count];
             for (int i = 0; i < count; i++)

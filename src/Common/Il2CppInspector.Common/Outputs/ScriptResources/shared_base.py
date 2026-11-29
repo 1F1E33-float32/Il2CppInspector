@@ -105,6 +105,9 @@ class BaseDisassemblerInterface(abc.ABC):
     def write_address(self, address: int, value: int):
         pass
 
+    def resolve_wasm_address(self, address: int, code_base: int) -> int:
+        raise NotImplementedError("This backend does not support WebAssembly address spaces")
+
 
 class ScriptContext:
     _backend: BaseDisassemblerInterface
@@ -115,9 +118,13 @@ class ScriptContext:
     ) -> None:
         self._backend = backend
         self._status = status
+        self._wasm_code_base = 0
 
     def from_hex(self, addr: str):
-        return int(addr, 0)
+        address = int(addr, 0)
+        if self._wasm_code_base and address:
+            return self._backend.resolve_wasm_address(address, self._wasm_code_base)
+        return address
 
     def parse_address(self, d: dict):
         return self.from_hex(d["virtualAddress"])
@@ -195,8 +202,10 @@ class ScriptContext:
         return 0
 
     def process_metadata(self, metadata: dict):
+        self._wasm_code_base = int(metadata.get("wasmCodeAddressBase", "0"), 0)
         # Function boundaries
         function_addresses = metadata["functionAddresses"]
+        function_ends = metadata.get("functionEndAddresses", {})
         function_addresses.sort()
         count = len(function_addresses)
 
@@ -207,7 +216,12 @@ class ScriptContext:
                 self._status.update_progress()
                 continue
 
-            end = self.from_hex(function_addresses[i + 1]) if i + 1 != count else None
+            if function_addresses[i] in function_ends:
+                # The exclusive end may be outside a file-backed segment. Preserve the encoded
+                # function length after translating its start into the disassembler address space.
+                end = start + int(function_ends[function_addresses[i]], 0) - int(function_addresses[i], 0)
+            else:
+                end = self.from_hex(function_addresses[i + 1]) if i + 1 != count else None
 
             self._backend.define_function(start, end)
             self._status.update_progress()

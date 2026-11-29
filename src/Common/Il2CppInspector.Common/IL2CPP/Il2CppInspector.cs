@@ -175,6 +175,9 @@ namespace Il2CppInspector
         // Thumb instruction pointers have the bottom bit set to signify a switch from ARM to Thumb when jumping
         private ulong getDecodedAddress(ulong addr)
         {
+            if (BinaryImage is WasmReader wasm)
+                return wasm.ResolveFunctionPointer(addr);
+
             if (BinaryImage.Arch != "ARM" && BinaryImage.Arch != "ARM64")
                 return addr;
 
@@ -272,12 +275,16 @@ namespace Il2CppInspector
             sortedFunctionPointers.Sort();
             sortedFunctionPointers = sortedFunctionPointers.Distinct().ToList();
 
-            // Guestimate function end addresses
+            // Wasm encodes exact body lengths; native images use the next known function as an estimate.
             FunctionAddresses = new Dictionary<ulong, ulong>(sortedFunctionPointers.Count);
-            for (var i = 0; i < sortedFunctionPointers.Count - 1; i++)
-                FunctionAddresses.Add(sortedFunctionPointers[i], sortedFunctionPointers[i + 1]);
-            // The last method end pointer will be incorrect but there is no way of calculating it
-            FunctionAddresses.Add(sortedFunctionPointers[^1], sortedFunctionPointers[^1]);
+            for (var i = 0; i < sortedFunctionPointers.Count; i++)
+            {
+                var start = sortedFunctionPointers[i];
+                var end = BinaryImage is WasmReader wasm
+                    ? wasm.GetFunctionEnd(start)
+                    : sortedFunctionPointers[Math.Min(i + 1, sortedFunctionPointers.Count - 1)];
+                FunctionAddresses.Add(start, end);
+            }
 
             // Organize custom attribute indices
             if (Version >= MetadataVersions.V241)
@@ -345,10 +352,8 @@ namespace Il2CppInspector
             if (start == 0)
                 return null;
 
-            // Consider the end of the method to be the start of the next method (or zero)
-            // The last method end will be wrong but there is no way to calculate it
             start = getDecodedAddress(start);
-            return (start, FunctionAddresses[start]);
+            return start == 0 ? null : (start, FunctionAddresses[start]);
         }
 
         // Get a concrete generic method pointer if available

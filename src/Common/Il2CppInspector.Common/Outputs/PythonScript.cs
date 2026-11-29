@@ -32,6 +32,10 @@ namespace Il2CppInspector.Outputs
             // Check that target script API is valid
             if (!GetAvailableTargets().Contains(target))
                 throw new InvalidOperationException("Unknown script API target: " + target);
+            if (model.Image is WasmReader && target != "IDA")
+                throw new NotSupportedException(
+                    $"WebAssembly script output currently supports IDA; {target} requires a WebAssembly address-space adapter."
+                );
 
             // Write types file first if it hasn't been specified
             var typeHeaderFile = Path.Combine(Path.GetDirectoryName(outputFile), Path.GetFileNameWithoutExtension(outputFile) + ".h");
@@ -84,6 +88,8 @@ namespace Il2CppInspector.Outputs
 
         private static string ClangTarget(string format, string arch)
         {
+            if (arch == "WASM")
+                return "wasm32-unknown-emscripten";
             var cpu = arch switch
             {
                 "x64" => "x86_64",

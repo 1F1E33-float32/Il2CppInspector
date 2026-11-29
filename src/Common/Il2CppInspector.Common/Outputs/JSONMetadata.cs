@@ -270,6 +270,14 @@ namespace Il2CppInspector.Outputs
 
         private void writeFunctions()
         {
+            if (model.Image is WasmReader)
+            {
+                writer.WriteString("wasmCodeAddressBase", WasmReader.CodeAddressBase.ToAddressString());
+                writer.WriteStartObject("functionEndAddresses");
+                foreach (var (start, end) in model.Package.FunctionAddresses)
+                    writer.WriteString(start.ToAddressString(), end.ToAddressString());
+                writer.WriteEndObject();
+            }
             writeArray(
                 "functionAddresses",
                 () =>
