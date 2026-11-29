@@ -9,6 +9,7 @@ dotnet run --project tests/Il2CppInspector.Tests -c Release -- --game <GameId> '
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --cpp-layout [clang]
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --unity-headers [clang]
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --metadata-version
+dotnet run --project tests/Il2CppInspector.Tests -c Release -- --wasm ['<WABT executable directory>']
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --stock '<Unity player directory>'
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --plugin-cli '<CLI DLL>' '<isolated directory>'
 dotnet run --project tests/Il2CppInspector.Tests -c Release -- --cli-targets '<CLI DLL>'
@@ -23,6 +24,7 @@ python -I tests/Il2CppInspector.Tests/Common/Outputs/ScriptResourcesTests.py
 - `--serialization` verifies versioned value/reference array construction and field boundaries across versions.
 - `--unity-headers` checks every embedded runtime/API header, 32/64-bit split class layouts, branch-specific metadata transitions, compact metadata records and rejection of prerelease Unity versions and unsupported metadata formats. Synthetic PE/metadata pairs exercise version 108 registration scanning, generic method tables, invokers and usage decoding in both pointer widths. Supplying `clang` compiles every type header for x86, ARM, ARM64 and Windows x64 and checks native offsets.
 - `--metadata-version` exercises the protected `GamePlugin.DetectMetadataVersions` API through a plugin fixture. It covers 32/64-bit binaries, erased or incorrect version words, same-size 29/31 headers, the 106/107 ambiguity, nil tokens, invalid records/native tables, input preservation, cancellation and isolation from normal auto-detect.
+- `--wasm` checks wasm32 section/LEB128 validation, unsupported variants, sparse and overlapping memory initialization, function imports and table indices, exact code boundaries, shared IL2CPP registration scanning, registration-thunk fallback, generic methods and invokers. Fixtures are written to `artifacts/wasm-tests`; supplying a WABT executable directory also validates and round-trips them through `wasm-validate`, `wasm2wat` and `wat2wasm`. Script tests cover IDA code/linear-memory translation and exact boundaries.
 - `--game` checks input matching, concrete value-type header sizes, decoded table/layout baselines (`Plugin/GameSampleTests.cs`), and optional DummyDll reference resolution (stage NSH `common.dat` as `global-metadata.dat`).
 - `--cpp-layout`, `--pdb-fixture`, `--dwarf-fixture` and `--dwarf-globals` run standalone checks by default and invoke external validators (`clang`, `lld`, `llvm-objcopy`, `llvm-pdbutil`, `readelf`, `gdb`, `llvm-symbolizer`, `idat`) when supplied.
 - `--pdb-fixture` also verifies RSDS identity recovery through PE RVA mapping when unpacking leaves a stale or out-of-file CodeView pointer, preserves valid file-pointer behavior, and rejects invalid signatures, truncated records and unterminated paths.
@@ -39,4 +41,4 @@ Prerelease-only metadata formats (including 35, 38, 104 and 105) and the legacy-
 
 Plugins with a normalized metadata file whose version word is missing can explicitly call `DetectMetadataVersions(binary, metadata, options)`. The metadata signature, section descriptors and records must remain intact. The API returns all final/patch header versions passing metadata and binary validation, preserves the borrowed stream position and input bytes, and never picks an arbitrary candidate. Empty or ambiguous results require plugin handling. It does not run during ordinary plugin selection or stock metadata loading.
 
-`Cy_JP_Windows_x.x.x` restores the embedded metadata signature after emulation, probes its header version against the recovered binary and accepts only one candidate. It no longer assumes metadata 31, a 256-byte header or 36-byte method records.
+`Cy_JP_Windows_x.x.x` restores the embedded metadata signature after emulation, probes its header version against the recovered binary and accepts only one candidate. It no longer assumes metadata 31, a 256-byte header or 36-byte method records. `Generic_xx_All_x.x.x` is an explicit-only plugin (`AutoDetect => false`) that skips the metadata sanity check, detects the metadata version via `DetectMetadataVersions`, and loads through the stock pipeline.

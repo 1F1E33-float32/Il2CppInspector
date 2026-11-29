@@ -28,7 +28,7 @@
 | `src/Common/Il2CppInspector.Common/Analysis` | GUI/CLI 共用请求与加载、建模、导出流程。 |
 | `src/Common/Il2CppInspector.Common/IL2CPP` | 元数据与二进制加载、版本判断、注册结构扫描。 |
 | `src/Common/Il2CppInspector.Common/Next` | 版本化元数据与二进制记录定义。 |
-| `src/Common/Il2CppInspector.Common/FileFormatStreams` | PE/ELF/Mach-O/NSO 等文件格式读取。 |
+| `src/Common/Il2CppInspector.Common/FileFormatStreams` | PE/ELF/Mach-O/NSO/WebAssembly 等文件格式读取。 |
 | `src/Common/Il2CppInspector.Common/Architectures` | 各架构的注册结构定位。 |
 | `src/Common/Il2CppInspector.Common/Reflection` | 仿 System.Reflection 的类型模型。 |
 | `src/Common/Il2CppInspector.Common/Cpp` | C/C++ 类型、声明生成与 Unity 头文件。 |
@@ -96,6 +96,9 @@
 
 - 布局为三列：640px 启动器（游戏选择、路径、输出目标）、280px 任务列表、剩余宽度的任务详情；其余选项放在 560px 可拖动的 Settings 浮层，Escape 关闭。
 - 保留深色渐变、Segoe UI 13px、28px 控件、四级游戏选择表及每列独立滚动；选择列展开为 140ms ease-out-quint，连续展开错开 35ms。动画在窗口帧时钟上运行，结束后落到精确宽度。
+- 任务和阶段条目用背景逐渐高亮显示进度，不另放细条；条目采用紧凑高度，保留阶段文本、百分比与耗时，未知总量显示扫光。背景动画使用窗口帧时钟，取消或失败保留实际完成比例。
+- 进度背景使用直接调色的不透明画刷；取消后所有阶段统一为黄色，包括已完成阶段。分栏使用独立占位的原生滚动条，列表行采用两侧 6px 留白与 6px 圆角，文字和选中高亮不得延伸到滚动条下方。
+- 任务列表显示 AnalysisRunner 按加载、各镜像建模及所选输出目标汇总的总进度；加载完成前尚未知完整任务计划时显示扫光，阶段详情仍显示各步骤进度。移除当前任务后自动选择最新的剩余任务。
 - 游戏选择按 GameId 的四段逐列展开；只有一个选项时自动选中。Auto-detect 不指定 Game。插件列表通过 `GamePlugins.Installed` 获取，按 `RequiredInputs` 禁用无关文件输入与 Select 按钮，并从请求中省略这些输入。Startup metadata 留空时由核心自动查找。
 - `AnalysisJob` 在后台线程调用 `AnalysisRunner`，通过线程安全队列将进度和日志交回 UI；任务列表及详情每 33ms 消费更新。详情只显示参数、阶段、最终状态和异常，其余诊断包含在 Copy 日志中。详情在底部时自动跟随，上滚暂停跟随。
 - 禁止并发任务写入相同或包含关系的输出目录（含多镜像的 output-N 目录）。取消通过 CancellationToken 与进度/导出检查点协作完成；窗口关闭时等待任务停止后退出。
@@ -198,6 +201,7 @@ dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --cli-
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --cpp-layout
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --unity-headers
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --metadata-version
+dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --wasm
 python -I tests/Il2CppInspector.Tests/Common/Outputs/ScriptResourcesTests.py
 # 验证 GUI/CLI 联合发布与插件布局
 dotnet publish Il2CppInspector.slnx -c Release -r win-x64 --self-contained false
