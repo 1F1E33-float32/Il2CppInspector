@@ -8,12 +8,22 @@ using Inspector = Il2CppInspector.Il2CppInspector;
 namespace Il2CppInspector.Analysis;
 
 /// <summary>Loads, models and exports IL2CPP data without depending on a host or transport.</summary>
-public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<string> log, CancellationToken cancellationToken = default)
+public sealed class AnalysisRunner(
+    Action<OperationProgress> progress,
+    Action<string> log,
+    CancellationToken cancellationToken = default,
+    Action<double> overallProgress = null
+)
 {
     private readonly Action<OperationProgress> _progress = progress;
     private readonly Action<string> _log = log;
     private readonly CancellationToken _cancellationToken = cancellationToken;
+    private readonly Action<double> _overallProgress = overallProgress;
     private OperationProgress? _active;
+    private readonly Lock _overallGate = new();
+    private int _totalStages;
+    private int _completedStages;
+    private double _stageFraction;
 
     public void Run(AnalysisRequest options)
     {
@@ -74,7 +84,21 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
         if (il2cppList.Count == 0)
             throw new InvalidDataException("No IL2CPP images were loaded.");
 
-        var debugFormats = options.Targets.Contains("Debug") ? il2cppList.Select(static i => DebugOutput.SelectFormat(i.BinaryImage)).ToArray() : [];
+        // Image count and plugin-driven exports become known after loading. Count pipeline stages, not nested reader reports.
+        var scriptTargets = options.Targets.Where(static target => target != "Debug").ToArray();
+        var debug = options.Targets.Contains("Debug");
+        int scripts = scriptTargets.Length;
+        int scriptStages = scripts == 0 ? 0 : (debug ? 1 : 2) + scripts + scripts - 1;
+        _totalStages = 1;
+        foreach (var image in il2cppList)
+        {
+            _totalStages += 2;
+            if (options.Targets.Count > 0 || image.Metadata.GamePlugin?.StreamExports == true)
+                _totalStages += 1 + (options.Targets.Count == 0 ? 2 : scriptStages + (debug ? 1 : 0));
+        }
+        _overallProgress?.Invoke((double)_completedStages / _totalStages);
+
+        var debugFormats = debug ? il2cppList.Select(static i => DebugOutput.SelectFormat(i.BinaryImage)).ToArray() : [];
 
         AnalysisLog.WriteLine($"Loaded {il2cppList.Count} image(s).");
         AnalysisLog.WriteLine();
@@ -112,8 +136,6 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
                     progress => appModel = new AppModel(model, false).Build(targetUnity, progressCallback: progress)
                 );
 
-                var scriptTargets = options.Targets.Where(static t => t != "Debug").ToArray();
-                var supplementMetadata = options.Targets.Contains("Debug");
                 if (options.Targets.Count == 0)
                 {
                     // Streaming plugins still export the header and JSON metadata without a script target.
@@ -130,7 +152,7 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
                     AnalysisLog.WriteLine($"Generating {target} script -> {scriptDir}");
                     if (firstScriptDir is null)
                     {
-                        WriteScriptInputs(appModel, scriptDir, supplementMetadata);
+                        WriteScriptInputs(appModel, scriptDir, debug);
                         firstScriptDir = scriptDir;
                     }
                     else
@@ -139,7 +161,7 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
                             "Copying C++ types and JSON metadata",
                             () =>
                             {
-                                if (!supplementMetadata)
+                                if (!debug)
                                     File.Copy(Path.Combine(firstScriptDir, "il2cpp.h"), Path.Combine(scriptDir, "il2cpp.h"), true);
                                 File.Copy(Path.Combine(firstScriptDir, "il2cpp.json"), Path.Combine(scriptDir, "il2cpp.json"), true);
                             }
@@ -155,7 +177,7 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
                                 target,
                                 Path.Combine(scriptDir, "il2cpp.h"),
                                 Path.Combine(scriptDir, "il2cpp.json"),
-                                includeTypeHeader: !supplementMetadata
+                                includeTypeHeader: !debug
                             )
                     );
                 }
@@ -202,6 +224,7 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
 
         _cancellationToken.ThrowIfCancellationRequested();
         AnalysisLog.WriteLine("Done.");
+        _overallProgress?.Invoke(1);
     }
 
     // With Debug the debugger symbols carry the types, so the header is skipped and the JSON supplements them.
@@ -227,6 +250,15 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
     private void Report(OperationProgress progress)
     {
         _cancellationToken.ThrowIfCancellationRequested();
+        if (_overallProgress is not null && _totalStages > 0 && progress.Total >= 0)
+        {
+            lock (_overallGate)
+            {
+                double fraction = progress.Total == 0 ? 1 : Math.Clamp((double)progress.Current / progress.Total, 0, 1);
+                _stageFraction = Math.Max(_stageFraction, fraction);
+                _overallProgress.Invoke(Math.Min((_completedStages + _stageFraction) / _totalStages, 0.999));
+            }
+        }
         if (_active is { } previous && previous.Label != progress.Label && previous.Detail is not ("done" or "failed" or "cancelled"))
         {
             var total = Math.Max(0, previous.Total);
@@ -248,6 +280,11 @@ public sealed class AnalysisRunner(Action<OperationProgress> progress, Action<st
             var last = _active.Value;
             var total = Math.Max(0, last.Total);
             Report(last with { Current = total, Total = total, Detail = "done" });
+            lock (_overallGate)
+            {
+                _completedStages++;
+                _stageFraction = 0;
+            }
         }
         catch (Exception ex)
         {

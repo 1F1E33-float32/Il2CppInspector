@@ -107,7 +107,7 @@ internal sealed class GamePicker : Border
                 column = _views[depth];
             else
             {
-                StackPanel rows = new();
+                StackPanel rows = new() { Margin = new Thickness(0, 4, 0, 8) };
                 Grid body = new() { RowDefinitions = new RowDefinitions("26,*") };
                 body.Children.Add(Header(Titles[depth]));
                 ScrollViewer scroll = Ui.Scroll(rows, chain: false);
@@ -133,9 +133,9 @@ internal sealed class GamePicker : Border
             }
             column.Rows.Children.Clear();
             for (int index = 0; index < values.Length; index++)
-                column.Rows.Children.Add(Row(depth, index, values[index]));
+                column.Rows.Children.Add(Row(depth, values[index]));
         }
-        PreferredHeight = Math.Max(150, maxRows * 30 + 28);
+        PreferredHeight = Math.Max(150, maxRows * 26 + 40);
         _openedFrom = Math.Max(1, from);
         _opened = Stopwatch.GetTimestamp();
         if (_views.Count > _openedFrom)
@@ -143,16 +143,15 @@ internal sealed class GamePicker : Border
         InvalidateMeasure();
     }
 
-    private Control Row(int depth, int index, string value)
+    private Control Row(int depth, string value)
     {
         var selected = value is null ? _path.Count == 0 : _path.Count > depth && _path[depth] == value;
         var current = selected && depth == Math.Max(0, _path.Count - 1);
         var background =
             current ? Palette.Accent
-            : selected ? Palette.AccentSoft
-            : index % 2 == 1 ? Palette.Stripe
+            : selected ? Palette.RowSelectedInactive
             : Brushes.Transparent;
-        Grid content = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 6) };
+        Grid content = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(7, 0) };
         var title = Ui.Text(value ?? "Auto-detect", color: current ? Brushes.White : Palette.Text);
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         content.Children.Add(title);
@@ -167,9 +166,10 @@ internal sealed class GamePicker : Border
         {
             FontWeight = FontWeight.Normal,
             Content = content,
-            Height = 30,
+            Height = 26,
+            Margin = new Thickness(6, 0),
             Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(0),
+            CornerRadius = new CornerRadius(6),
             Background = background,
             BorderThickness = new Thickness(0),
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -178,7 +178,7 @@ internal sealed class GamePicker : Border
         row.PointerEntered += (_, _) =>
         {
             if (!selected)
-                row.Background = Palette.Fill;
+                row.Background = Palette.RowHover;
         };
         row.PointerExited += (_, _) => row.Background = background;
         row.Click += (_, _) => Choose(depth, value);

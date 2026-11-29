@@ -61,6 +61,7 @@ internal static class Ui
             Content = content,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            AllowAutoHide = false,
             IsScrollChainingEnabled = chain,
         };
 }

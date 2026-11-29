@@ -49,6 +49,7 @@ internal sealed class AnalysisJob
     internal List<JobStage> Stages { get; } = [];
     internal string Error { get; private set; }
     internal bool Cancelling { get; private set; }
+    internal double? OverallProgress { get; private set; }
     internal Task Completion { get; }
     internal string Title => Request.Game ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(Request.OutputDir));
     internal string Targets => Request.Targets.Count == 0 ? "DummyDll" : string.Join(" / ", Request.Targets);
@@ -64,7 +65,8 @@ internal sealed class AnalysisJob
                 new AnalysisRunner(
                     progress => _updates.Enqueue(new(progress, null, null)),
                     line => _updates.Enqueue(new(null, line, null)),
-                    _cancellation.Token
+                    _cancellation.Token,
+                    ratio => _updates.Enqueue(new(null, null, null, ratio))
                 ).Run(request);
                 _updates.Enqueue(new(null, null, JobStatus.Succeeded));
             }
@@ -88,7 +90,11 @@ internal sealed class AnalysisJob
         while (_updates.TryDequeue(out var update))
         {
             changed = true;
-            if (update.Progress is { } progress)
+            if (update.OverallProgress is double ratio)
+            {
+                OverallProgress = ratio;
+            }
+            else if (update.Progress is { } progress)
             {
                 var last = Stages.LastOrDefault();
                 if (last is null || last.Progress.Label != progress.Label || last.Ended)
@@ -171,5 +177,5 @@ internal sealed class AnalysisJob
         }
     }
 
-    private readonly record struct Update(OperationProgress? Progress, string Line, JobStatus? Status);
+    private readonly record struct Update(OperationProgress? Progress, string Line, JobStatus? Status, double? OverallProgress = null);
 }

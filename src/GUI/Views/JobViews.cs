@@ -23,18 +23,19 @@ internal sealed class TaskRow : Button
         CornerRadius = new CornerRadius(4),
         VerticalAlignment = VerticalAlignment.Center,
     };
-    private readonly StageProgress _progress = new() { Margin = new Thickness(16, 0, 0, 0) };
+    private readonly ProgressBackground _progress = new();
     private bool _selected;
 
     internal TaskRow(AnalysisJob job, Action select)
     {
         _job = job;
         Height = double.NaN;
-        BorderThickness = new Thickness(0);
+        BorderThickness = new Thickness(1);
+        BorderBrush = Brushes.Transparent;
         FontWeight = FontWeight.Normal;
         HorizontalAlignment = HorizontalAlignment.Stretch;
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        Padding = new Thickness(10, 8);
+        Padding = new Thickness(0);
         CornerRadius = new CornerRadius(7);
         Background = Brushes.Transparent;
         Grid heading = new() { ColumnDefinitions = new ColumnDefinitions("8,*") };
@@ -46,39 +47,57 @@ internal sealed class TaskRow : Button
         heading.Children.Add(_title);
         _meta.TextTrimming = TextTrimming.CharacterEllipsis;
         _meta.Margin = new Thickness(16, 0, 0, 0);
-        Content = new StackPanel { Spacing = 4, Children = { heading, _meta, _progress } };
-        PointerEntered += (_, _) =>
+        Content = new Grid
         {
-            if (!_selected)
-                Background = Palette.RowHover;
+            Children =
+            {
+                _progress,
+                new StackPanel
+                {
+                    Margin = new Thickness(10, 5),
+                    Spacing = 1,
+                    Children = { heading, _meta },
+                },
+            },
         };
-        PointerExited += (_, _) =>
-        {
-            if (!_selected)
-                Background = Brushes.Transparent;
-        };
+        PointerEntered += (_, _) => UpdateBackground();
+        PointerExited += (_, _) => UpdateBackground();
         Click += (_, _) => select();
     }
 
     internal void Update(bool selected)
     {
         _selected = selected;
-        Background =
-            selected ? Palette.Accent
-            : IsPointerOver ? Palette.RowHover
-            : Brushes.Transparent;
+        UpdateBackground();
         _title.Foreground = selected ? Brushes.White : Palette.Text;
-        _meta.Foreground = selected ? Palette.OnAccentSecondary : Palette.Tertiary;
-        _dot.Background = StatusBrush(_job.Status);
-        JobStage stage = _job.ActiveStage;
+        _meta.Foreground = Palette.ProgressText;
+        _dot.Background = StatusBrush(_job.Cancelling ? JobStatus.Cancelled : _job.Status);
+        JobStage stage = _job.ActiveStage ?? _job.Stages.LastOrDefault();
         string state =
             _job.Cancelling && _job.Status == JobStatus.Running ? "Cancelling…"
             : _job.Status == JobStatus.Running ? stage?.Progress.Label ?? "Starting"
             : _job.Status.ToString();
         _meta.Text = $"{state} · {_job.Targets}";
-        _progress.IsVisible = stage is not null;
-        if (stage is not null)
-            _progress.Update(stage.Ratio, selected ? Brushes.White : Palette.AccentFill, selected ? Palette.OnAccentTrack : Palette.Separator);
+        _progress.Update(
+            _job.OverallProgress,
+            Palette.Progress(_job.Cancelling ? JobStatus.Cancelled : _job.Status),
+            _job.Status == JobStatus.Running && !_job.Cancelling
+        );
+    }
+
+    private void UpdateBackground()
+    {
+        bool cancelled = _job.Cancelling || _job.Status == JobStatus.Cancelled;
+        Background =
+            cancelled ? Palette.CancelledBackground
+            : _selected ? Palette.SelectedRow
+            : IsPointerOver ? Palette.RowHover
+            : Brushes.Transparent;
+        BorderBrush = _selected
+            ? cancelled
+                ? Palette.CancelledBorder
+                : Palette.Accent
+            : Brushes.Transparent;
     }
 
     internal static IBrush StatusBrush(JobStatus status) =>
@@ -94,23 +113,22 @@ internal sealed class TaskRow : Button
 internal sealed class StageBlock : Border
 {
     private readonly TextBlock _title = Ui.Text("", 12.5);
-    private readonly TextBlock _summary = Ui.Text("", 12.5, Palette.Secondary);
-    private readonly StageProgress _progress = new();
+    private readonly TextBlock _summary = Ui.Text("", 12.5, Palette.ProgressText);
+    private readonly ProgressBackground _progress = new();
 
     internal StageBlock()
     {
-        Padding = new Thickness(12, 10, 12, 12);
-        CornerRadius = new CornerRadius(10);
+        CornerRadius = new CornerRadius(8);
         BorderThickness = new Thickness(1);
         BorderBrush = Palette.StageBorder;
         Background = Palette.StageBackground;
-        Grid heading = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 0, 0, 5) };
+        Grid heading = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(9, 6) };
         _title.TextTrimming = TextTrimming.CharacterEllipsis;
         _summary.Margin = new Thickness(12, 0, 0, 0);
         heading.Children.Add(_title);
         Grid.SetColumn(_summary, 1);
         heading.Children.Add(_summary);
-        Child = new StackPanel { Children = { heading, _progress } };
+        Child = new Grid { Children = { _progress, heading } };
     }
 
     internal void Update(AnalysisJob job, JobStage stage)
@@ -118,25 +136,15 @@ internal sealed class StageBlock : Border
         _title.Inlines.Clear();
         _title.Inlines.Add(new Run(stage.Progress.Label));
         if (!string.IsNullOrEmpty(stage.Detail))
-            _title.Inlines.Add(new Run("  " + stage.Detail) { Foreground = Palette.Tertiary });
+            _title.Inlines.Add(new Run("  " + stage.Detail) { Foreground = Palette.ProgressText });
         _summary.Text = stage.Summary;
-        double? ratio = stage.Ratio;
-        IBrush fill = Palette.StageFill;
-        if (job.Status == JobStatus.Cancelled && (stage.Progress.Detail == "cancelled" || !stage.Ended))
-        {
-            ratio = 1;
-            fill = Palette.Warning;
-        }
-        else if (stage.Failed)
-        {
-            ratio ??= 1;
-            fill = Palette.Danger;
-        }
-        else if (!stage.Ended && job.Status != JobStatus.Running)
-        {
-            ratio = 1;
-            fill = Palette.Danger;
-        }
-        _progress.Update(ratio, fill, Palette.Separator);
+        bool cancelled = job.Cancelling || job.Status == JobStatus.Cancelled;
+        Background = cancelled ? Palette.CancelledBackground : Palette.StageBackground;
+        BorderBrush = cancelled ? Palette.CancelledBorder : Palette.StageBorder;
+        var fill =
+            cancelled ? Palette.ProgressWarning
+            : stage.Failed || (!stage.Ended && job.Status != JobStatus.Running) ? Palette.ProgressDanger
+            : Palette.ProgressFill;
+        _progress.Update(stage.Ratio, fill, job.Status == JobStatus.Running && !stage.Ended && !cancelled);
     }
 }

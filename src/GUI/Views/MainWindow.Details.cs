@@ -67,7 +67,7 @@ internal sealed partial class MainWindow
             row.Children.Add(text);
             paths.Children.Add(row);
         }
-        _stages = new() { Spacing = 12 };
+        _stages = new() { Spacing = 6 };
         _status = Ui.Text("");
         _status.FontWeight = FontWeight.SemiBold;
         _jobError = new()
@@ -146,8 +146,7 @@ internal sealed partial class MainWindow
         _noTasks.IsVisible = _jobs.Count == 0;
         if (_selected == job)
         {
-            _selected = null;
-            RebuildDetails();
+            Select(_jobs.LastOrDefault().Job);
         }
     }
 
