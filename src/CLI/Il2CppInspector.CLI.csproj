@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../Common/Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+    <ProjectReference Include="../Common/Il2CppInspector.Managed/Il2CppInspector.Managed.csproj" />
     <ProjectReference Include="../GUI/Il2CppInspector.GUI.csproj" ReferenceOutputAssembly="false" />
     <GamePluginProjects Include="../Plugins/*/*.csproj" />
     <ProjectReference Include="@(GamePluginProjects)" ReferenceOutputAssembly="false" />

@@ -30,6 +30,12 @@ public sealed class AnalysisRunner(
         using var log = new AnalysisLog(_log, _cancellationToken);
         _cancellationToken.ThrowIfCancellationRequested();
 
+        var recoverIl = options.Targets.Any(static t => t.Equals(AnalysisRequest.RecoverIlTarget, StringComparison.OrdinalIgnoreCase));
+        if (recoverIl && options.Targets.Count > 1)
+            throw new ArgumentException($"Target '{AnalysisRequest.RecoverIlTarget}' cannot be combined with IDA, Ghidra, BinaryNinja or Debug.");
+        if (recoverIl && options.MethodBodyRecovery is null)
+            throw new InvalidOperationException($"Target '{AnalysisRequest.RecoverIlTarget}' requires a method-body recovery host.");
+
         // Resolve an explicit plugin before parsing its input files.
         if (options.Game is not null)
             GamePlugins.Get(options.Game);
@@ -85,7 +91,9 @@ public sealed class AnalysisRunner(
             throw new InvalidDataException("No IL2CPP images were loaded.");
 
         // Image count and plugin-driven exports become known after loading. Count pipeline stages, not nested reader reports.
-        var scriptTargets = options.Targets.Where(static target => target != "Debug").ToArray();
+        var scriptTargets = options
+            .Targets.Where(static target => target != "Debug" && !target.Equals(AnalysisRequest.RecoverIlTarget, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
         var debug = options.Targets.Contains("Debug");
         int scripts = scriptTargets.Length;
         int scriptStages = scripts == 0 ? 0 : (debug ? 1 : 2) + scripts + scripts - 1;
@@ -93,12 +101,17 @@ public sealed class AnalysisRunner(
         foreach (var image in il2cppList)
         {
             _totalStages += 2;
-            if (options.Targets.Count > 0 || image.Metadata.GamePlugin?.StreamExports == true)
+            if (!recoverIl && (options.Targets.Count > 0 || image.Metadata.GamePlugin?.StreamExports == true))
                 _totalStages += 1 + (options.Targets.Count == 0 ? 2 : scriptStages + (debug ? 1 : 0));
         }
         _overallProgress?.Invoke((double)_completedStages / _totalStages);
 
         var debugFormats = debug ? il2cppList.Select(static i => DebugOutput.SelectFormat(i.BinaryImage)).ToArray() : [];
+        if (recoverIl)
+        {
+            foreach (var image in il2cppList)
+                options.MethodBodyRecovery.ValidateSupported(image.BinaryImage);
+        }
 
         AnalysisLog.WriteLine($"Loaded {il2cppList.Count} image(s).");
         AnalysisLog.WriteLine();
@@ -120,14 +133,22 @@ public sealed class AnalysisRunner(
             TypeModel model = null;
             RunStage("Building type model", progress => model = new TypeModel(il2cpp, progress));
 
-            // DummyDll with per-assembly progress
-            var dllOut = Path.Combine(output, "DummyDll");
-            AnalysisLog.WriteLine($"Generating DummyDlls -> {dllOut}");
-            RunStage("Generating DummyDlls", progress => new AssemblyShims(model) { ProgressCallback = progress }.Write(dllOut));
+            // DummyDll or ManagedDll with per-assembly progress
+            var dllOut = Path.Combine(output, recoverIl ? "ManagedDll" : "DummyDll");
+            var dllStageLabel = recoverIl ? "Generating ManagedDlls" : "Generating DummyDlls";
+            AnalysisLog.WriteLine($"{dllStageLabel} -> {dllOut}");
+            RunStage(
+                dllStageLabel,
+                progress =>
+                {
+                    using var bodyProvider = recoverIl ? options.MethodBodyRecovery.CreateProvider(model, _cancellationToken) : null;
+                    new AssemblyShims(model) { ProgressCallback = progress, BodyProvider = bodyProvider }.Write(dllOut);
+                }
+            );
 
             var streamExports = il2cpp.Metadata.GamePlugin?.StreamExports == true;
 
-            if (options.Targets.Count > 0 || streamExports)
+            if (!recoverIl && (options.Targets.Count > 0 || streamExports))
             {
                 AppModel appModel = null;
                 var targetUnity = unityVersion ?? il2cpp.Metadata.GamePlugin?.DefaultUnityVersion;

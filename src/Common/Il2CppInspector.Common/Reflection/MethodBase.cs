@@ -42,18 +42,24 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredParameters != null)
-                    return declaredParameters;
-                if (Definition.IsValid)
+                var existing = declaredParameters;
+                if (existing != null)
+                    return existing;
+                lock (this)
                 {
-                    var parameters = new List<ParameterInfo>(Definition.ParameterCount);
-                    for (var p = Definition.ParameterStart; p < Definition.ParameterStart + Definition.ParameterCount; p++)
-                        parameters.Add(new ParameterInfo(Assembly.Model.Package, p, this));
-                    return declaredParameters = parameters;
+                    if (declaredParameters != null)
+                        return declaredParameters;
+                    if (Definition.IsValid)
+                    {
+                        var parameters = new List<ParameterInfo>(Definition.ParameterCount);
+                        for (var p = Definition.ParameterStart; p < Definition.ParameterStart + Definition.ParameterCount; p++)
+                            parameters.Add(new ParameterInfo(Assembly.Model.Package, p, this));
+                        return declaredParameters = parameters;
+                    }
+                    return declaredParameters = rootDefinition
+                        .DeclaredParameters.Select(p => p.SubstituteGenericArguments(this, DeclaringType.GetGenericArguments(), genericArguments))
+                        .ToList();
                 }
-                return declaredParameters = rootDefinition
-                    .DeclaredParameters.Select(p => p.SubstituteGenericArguments(this, DeclaringType.GetGenericArguments(), genericArguments))
-                    .ToList();
             }
         }
 
@@ -61,7 +67,8 @@ namespace Il2CppInspector.Reflection
         {
             if (Assembly.Model.RetainMethodParameters)
                 return;
-            declaredParameters = null;
+            lock (this)
+                declaredParameters = null;
             if (rootDefinition != this)
                 rootDefinition.ReleaseTransientParameters();
         }
@@ -229,12 +236,15 @@ namespace Il2CppInspector.Reflection
                 throw new ArgumentException("The number of generic arguments provided does not match the generic type definition.");
             }
 
-            genericMethodInstances ??= new Dictionary<TypeInfo[], MethodBase>(new TypeInfo.TypeArgumentsComparer()) { [genericArguments] = this };
-            if (genericMethodInstances.TryGetValue(typeArguments, out var result))
+            lock (this)
+            {
+                genericMethodInstances ??= new Dictionary<TypeInfo[], MethodBase>(new TypeInfo.TypeArgumentsComparer()) { [genericArguments] = this };
+                if (genericMethodInstances.TryGetValue(typeArguments, out var result))
+                    return result;
+                result = MakeGenericMethodImpl(typeArguments);
+                genericMethodInstances[typeArguments] = result;
                 return result;
-            result = MakeGenericMethodImpl(typeArguments);
-            genericMethodInstances[typeArguments] = result;
-            return result;
+            }
         }
 
         protected abstract MethodBase MakeGenericMethodImpl(TypeInfo[] typeArguments);

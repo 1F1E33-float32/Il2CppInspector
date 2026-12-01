@@ -160,6 +160,9 @@ namespace Il2CppInspector.Outputs
         // Suppress informational attributes
         public bool SuppressMetadata { get; set; }
 
+        // Optional recovered CIL method-body provider supplied by hosts
+        internal IMethodBodyProvider BodyProvider { get; set; }
+
         // .NET type model
         private readonly TypeModel model;
 
@@ -174,6 +177,7 @@ namespace Il2CppInspector.Outputs
         private TypeDef metadataOffsetAttribute;
         private TypeDef metadataPreviewAttribute;
         private TypeDef tokenAttribute;
+        private TypeDef unsupportedMethodException;
 
         // Runtime attributes we need to add
         private TypeInfo? inlineArrayAttribute;
@@ -184,8 +188,12 @@ namespace Il2CppInspector.Outputs
         // All modules (single-module assemblies)
         private readonly Dictionary<Assembly, ModuleDef> modules = [];
         private readonly Dictionary<ModuleDef, Dictionary<TypeInfo, TypeDefUser>> types = [];
+        private readonly Dictionary<ModuleDef, Dictionary<FieldInfo, FieldDef>> fieldsByModule = [];
+        private readonly Dictionary<ModuleDef, Dictionary<MethodBase, MethodDef>> methodsByModule = [];
+        private readonly Dictionary<ModuleDef, List<(MethodBase Method, MethodDef Def)>> methodOrderByModule = [];
         private readonly Dictionary<ModuleDef, Dictionary<TypeInfo, TypeSig>> signatureCache = [];
         private readonly Dictionary<ModuleDef, Dictionary<TypeSig, CilBody>> defaultBodies = [];
+        private Dictionary<(string ModuleName, string FullName), TypeInfo> typesByScope;
 
         // Custom attributes we will apply directly instead of with a custom attribute function pointer
         private Dictionary<TypeInfo, TypeDef> directApplyAttributes;
@@ -200,9 +208,9 @@ namespace Il2CppInspector.Outputs
 
             // Import our IL2CPP application's copy of System.Attribute
             // to avoid introducing a dependency on System.Private.CoreLib (.NET Core) from Il2CppInspector itself
-            var attributeType = model.TypesByFullName["System.Attribute"];
-            var attributeCtor = attributeType.DeclaredConstructors.First(c => !c.IsPublic && !c.IsStatic);
-            var attributeTypeRef = GetTypeRef(module, attributeType);
+            var attributeTypeRef = model.TypesByFullName.TryGetValue("System.Attribute", out var attributeType)
+                ? GetTypeRef(module, attributeType)
+                : new TypeRefUser(module, "System", "Attribute", module.CorLibTypes.AssemblyRef);
             var attributeCtorRef = new MemberRefUser(
                 attributeTypeRef.Module,
                 ".ctor",
@@ -273,6 +281,38 @@ namespace Il2CppInspector.Outputs
             tokenAttribute = createAttribute("TokenAttribute");
             tokenAttribute.Fields.Add(new FieldDefUser("Token", stringField, FieldAttributes.Public));
             tokenAttribute.AddDefaultConstructor(attributeCtorRef);
+
+            if (BodyProvider != null)
+            {
+                var notSupportedTypeRef = model.TypesByFullName.TryGetValue("System.NotSupportedException", out var notSupportedType)
+                    ? GetTypeRef(module, notSupportedType)
+                    : new TypeRefUser(module, "System", "NotSupportedException", module.CorLibTypes.AssemblyRef);
+                var baseExceptionCtorRef = new MemberRefUser(
+                    module,
+                    ".ctor",
+                    MethodSig.CreateInstance(module.CorLibTypes.Void, module.CorLibTypes.String),
+                    notSupportedTypeRef
+                );
+                var exType = new TypeDefUser(rootNamespace, "Il2CppInspectorNotSupportedException", notSupportedTypeRef)
+                {
+                    Attributes = TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+                };
+                var exCtor = new MethodDefUser(
+                    ".ctor",
+                    MethodSig.CreateInstance(module.CorLibTypes.Void, module.CorLibTypes.String),
+                    MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName
+                );
+                exCtor.ParamDefs.Add(new ParamDefUser("message", 1));
+                var exCtorBody = new CilBody { MaxStack = 2 };
+                exCtorBody.Instructions.Add(OpCodes.Ldarg_0.ToInstruction());
+                exCtorBody.Instructions.Add(OpCodes.Ldarg_1.ToInstruction());
+                exCtorBody.Instructions.Add(OpCodes.Call.ToInstruction(baseExceptionCtorRef));
+                exCtorBody.Instructions.Add(OpCodes.Ret.ToInstruction());
+                exCtor.Body = exCtorBody;
+                exType.Methods.Add(exCtor);
+                module.Types.Add(exType);
+                unsupportedMethodException = exType;
+            }
 
             return module;
         }
@@ -503,6 +543,9 @@ namespace Il2CppInspector.Outputs
             if (mType.IsExplicitLayout && !field.IsStatic)
                 mField.FieldOffset = (uint)field.Offset;
             mType.Fields.Add(mField);
+            if (!fieldsByModule.TryGetValue(module, out var moduleFields))
+                fieldsByModule.Add(module, moduleFields = []);
+            moduleFields[field] = mField;
             return mField;
         }
 
@@ -666,7 +709,14 @@ namespace Il2CppInspector.Outputs
 
             // Add method to type
             mType.Methods.Add(mMethod);
-            method.ReleaseTransientParameters();
+            if (!methodsByModule.TryGetValue(module, out var moduleMethods))
+                methodsByModule.Add(module, moduleMethods = []);
+            moduleMethods[method] = mMethod;
+            if (!methodOrderByModule.TryGetValue(module, out var orderedMethods))
+                methodOrderByModule.Add(module, orderedMethods = []);
+            orderedMethods.Add((method, mMethod));
+            if (BodyProvider == null)
+                method.ReleaseTransientParameters();
             return mMethod;
         }
 
@@ -703,6 +753,13 @@ namespace Il2CppInspector.Outputs
         {
             var returnType = method is MethodInfo mi ? GetTypeSig(module, mi.ReturnType) : module.CorLibTypes.Void;
             var parameters = method.DeclaredParameters.Select(p => GetTypeSig(module, p.ParameterType)).ToArray();
+            var genCount = method.IsGenericMethodDefinition ? (uint)method.GetGenericArguments().Length : 0u;
+            if (genCount > 0)
+            {
+                return method.IsStatic
+                    ? MethodSig.CreateStaticGeneric(genCount, returnType, parameters)
+                    : MethodSig.CreateInstanceGeneric(genCount, returnType, parameters);
+            }
             return method.IsStatic ? MethodSig.CreateStatic(returnType, parameters) : MethodSig.CreateInstance(returnType, parameters);
         }
 
@@ -801,13 +858,41 @@ namespace Il2CppInspector.Outputs
             return signature;
         }
 
+        private static TypeSig TryGetCorLibPrimitiveSig(ModuleDef module, string ns, string name)
+        {
+            if (ns != "System")
+                return null;
+            return name switch
+            {
+                "Void" => module.CorLibTypes.Void,
+                "Boolean" => module.CorLibTypes.Boolean,
+                "Char" => module.CorLibTypes.Char,
+                "SByte" => module.CorLibTypes.SByte,
+                "Byte" => module.CorLibTypes.Byte,
+                "Int16" => module.CorLibTypes.Int16,
+                "UInt16" => module.CorLibTypes.UInt16,
+                "Int32" => module.CorLibTypes.Int32,
+                "UInt32" => module.CorLibTypes.UInt32,
+                "Int64" => module.CorLibTypes.Int64,
+                "UInt64" => module.CorLibTypes.UInt64,
+                "Single" => module.CorLibTypes.Single,
+                "Double" => module.CorLibTypes.Double,
+                "IntPtr" => module.CorLibTypes.IntPtr,
+                "UIntPtr" => module.CorLibTypes.UIntPtr,
+                "String" => module.CorLibTypes.String,
+                "Object" => module.CorLibTypes.Object,
+                "TypedReference" => module.CorLibTypes.TypedReference,
+                _ => null,
+            };
+        }
+
         // Convert Il2CppInspector TypeInfo into type signature
         private TypeSig GetTypeSigImpl(ModuleDef module, TypeInfo type)
         {
             // Encode CLR primitive signatures as ELEMENT_TYPE_I4/I8/etc., including RVA fields.
-            if (type.IsPrimitive || type.FullName is "System.String" or "System.Object")
+            if (!type.HasElementType && !type.IsGenericParameter && !type.IsGenericType)
             {
-                var primitive = module.CorLibTypes.GetCorLibTypeSig(type.Namespace, type.Name, module.CorLibTypes.AssemblyRef);
+                var primitive = TryGetCorLibPrimitiveSig(module, type.Namespace, type.BaseName);
                 if (primitive != null)
                     return primitive;
             }
@@ -840,7 +925,7 @@ namespace Il2CppInspector.Outputs
             var definition = type.IsGenericType ? type.GetGenericTypeDefinition() : type;
             if (typeOwnerModule == module && types.TryGetValue(module, out var localTypes) && localTypes.TryGetValue(definition, out var localType))
             {
-                var localSig = localType.ToTypeSig(type.IsValueType);
+                TypeSig localSig = type.IsValueType ? new ValueTypeSig(localType) : new ClassSig(localType);
                 if (!type.IsGenericType)
                     return localSig;
                 var genericSig = new GenericInstSig(localSig.ToClassOrValueTypeSig(), type.GenericTypeArguments.Length);
@@ -853,12 +938,13 @@ namespace Il2CppInspector.Outputs
             //Keep the same as TypeDef
             string ns = type.IsNested ? null : type.Namespace;
             // Get reference to type; use nested type as resolution scope if applicable
-            var typeSig = new TypeRefUser(
+            var typeRef = new TypeRefUser(
                 typeOwnerModule,
                 ns,
                 type.BaseName,
                 type.DeclaringType != null ? (IResolutionScope)GetTypeRef(module, type.DeclaringType).ScopeType : typeOwnerModuleRef
-            ).ToTypeSig(type.IsValueType);
+            );
+            TypeSig typeSig = type.IsValueType ? new ValueTypeSig(typeRef) : new ClassSig(typeRef);
 
             // Non-generic type (CLASS / VALUETYPE)
             if (!type.GetGenericArguments().Any())
@@ -875,16 +961,36 @@ namespace Il2CppInspector.Outputs
 
         public Action<OperationProgress> ProgressCallback { get; set; }
 
+        // Build populated dnlib modules in memory without writing files to disk
+        internal IReadOnlyDictionary<Assembly, ModuleDef> BuildModules(EventHandler<string> statusCallback = null)
+        {
+            BuildAndExport(outputPath: null, stream: false, statusCallback);
+            return modules;
+        }
+
         // Generate and save all DLLs
         public void Write(string outputPath, EventHandler<string> statusCallback = null)
         {
             var stream = model.Package.Metadata.GamePlugin?.StreamExports == true;
+            BuildAndExport(outputPath, stream, statusCallback);
+        }
+
+        private void BuildAndExport(string outputPath, bool stream, EventHandler<string> statusCallback)
+        {
+            var stageLabel = BodyProvider != null ? "Generating ManagedDlls" : "Generating DummyDlls";
             long completed = 0;
-            long total = model.Assemblies.Count * 3L;
-            void Report(string detail) => ProgressCallback?.Invoke(new OperationProgress("Generating DummyDlls", completed, total, detail));
+            long methodSteps = BodyProvider != null ? model.MethodsByDefinitionIndex.Length : 0L;
+            long writeSteps = outputPath != null ? model.Assemblies.Count : 0L;
+            long total = model.Assemblies.Count * 2L + writeSteps + methodSteps;
+            var progressGate = new Lock();
+            void Report(string detail)
+            {
+                lock (progressGate)
+                    ProgressCallback?.Invoke(new OperationProgress(stageLabel, Interlocked.Read(ref completed), total, detail));
+            }
             Report("Preparing assemblies");
-            // Create folder for DLLs
-            Directory.CreateDirectory(outputPath);
+            if (outputPath != null)
+                Directory.CreateDirectory(outputPath);
 
             if (model.Package.Version >= MetadataVersions.V290)
             {
@@ -919,6 +1025,13 @@ namespace Il2CppInspector.Outputs
             // Generate blank assemblies
             // We have to do this before adding anything else so we can reference every module
             modules.Clear();
+            types.Clear();
+            fieldsByModule.Clear();
+            methodsByModule.Clear();
+            methodOrderByModule.Clear();
+            signatureCache.Clear();
+            defaultBodies.Clear();
+            unsupportedMethodException = null;
 
             foreach (var asm in model.Assemblies)
             {
@@ -932,9 +1045,8 @@ namespace Il2CppInspector.Outputs
             if (!SuppressMetadata)
             {
                 var baseDll = CreateBaseAssembly();
-
-                // Write base assembly to disk
-                baseDll.Write(Path.Combine(outputPath, baseDll.Name));
+                if (outputPath != null)
+                    baseDll.Write(Path.Combine(outputPath, baseDll.Name));
             }
 
             // Initialize required builtin attributes we might need to add
@@ -952,7 +1064,8 @@ namespace Il2CppInspector.Outputs
                 Report("Preparing " + asm.ShortName);
             }
 
-            var exportAssemblies = stream
+            var releaseAfterWrite = stream || BodyProvider != null;
+            var exportAssemblies = releaseAfterWrite
                 ? model.Assemblies.OrderByDescending(a => a.DefinedTypes.Sum(t => (long)t.Definition.MethodCount + t.Definition.FieldCount)).ToArray()
                 : model.Assemblies.ToArray();
             foreach (var asm in exportAssemblies)
@@ -975,10 +1088,52 @@ namespace Il2CppInspector.Outputs
                 if (types.TryGetValue(module, out var shallowTypes))
                     foreach (var (typeInfo, typeDef) in shallowTypes)
                         PopulateType(module, typeDef, typeInfo);
-                completed++;
+
+                if (BodyProvider != null && methodOrderByModule.TryGetValue(module, out var orderedMethods))
+                {
+                    _ = module.CorLibTypes;
+                    _ = EnsureTypeLookup();
+                    var resolver = new ModuleMemberResolver(this, module);
+                    var dop = Math.Max(1, BodyProvider.MaxDegreeOfParallelism);
+
+                    void RecoverOne(MethodBase method, MethodDef mMethod)
+                    {
+                        var recoveredBody = BodyProvider.TryCreateBody(method, mMethod, resolver);
+                        if (mMethod.Body != null && recoveredBody != null)
+                            mMethod.Body = recoveredBody;
+                        method.ReleaseTransientParameters();
+                        var done = Interlocked.Increment(ref completed);
+                        if ((done & 63) == 0)
+                            Report($"Recovering {asm.ShortName}");
+                    }
+
+                    if (dop == 1 || orderedMethods.Count <= 1)
+                    {
+                        foreach (var (method, mMethod) in orderedMethods)
+                        {
+                            AnalysisLog.CheckCancellation();
+                            RecoverOne(method, mMethod);
+                        }
+                    }
+                    else
+                    {
+                        Parallel.For(
+                            0,
+                            orderedMethods.Count,
+                            new ParallelOptions { MaxDegreeOfParallelism = dop, CancellationToken = AnalysisLog.CancellationToken },
+                            i =>
+                            {
+                                var (method, mMethod) = orderedMethods[i];
+                                RecoverOne(method, mMethod);
+                            }
+                        );
+                    }
+                }
+
+                Interlocked.Increment(ref completed);
                 Report("Populating " + asm.ShortName);
 
-                if (stream)
+                if (releaseAfterWrite && outputPath != null)
                 {
                     WriteModule(module);
                     ReleaseModuleMembers(module);
@@ -986,7 +1141,7 @@ namespace Il2CppInspector.Outputs
             }
 
             // Write all assemblies to disk
-            if (!stream)
+            if (!releaseAfterWrite && outputPath != null)
             {
                 foreach (var module in modules.Values)
                 {
@@ -1001,7 +1156,7 @@ namespace Il2CppInspector.Outputs
                 statusCallback?.Invoke(this, "Generating " + asm.Name);
                 Report("Generating " + asm.Name);
                 asm.Write(Path.Combine(outputPath, asm.Name));
-                completed++;
+                Interlocked.Increment(ref completed);
                 Report("Generating " + asm.Name);
             }
 
@@ -1029,9 +1184,217 @@ namespace Il2CppInspector.Outputs
             }
             module.CustomAttributes.Clear();
             module.Assembly.CustomAttributes.Clear();
+            fieldsByModule.Remove(module);
+            methodsByModule.Remove(module);
+            methodOrderByModule.Remove(module);
             signatureCache.Remove(module);
             defaultBodies.Remove(module);
             dnlibExtensions.ReleaseAnnotationCache(module);
+        }
+
+        private Dictionary<(string ModuleName, string FullName), TypeInfo> EnsureTypeLookup()
+        {
+            if (typesByScope != null)
+                return typesByScope;
+            var map = new Dictionary<(string ModuleName, string FullName), TypeInfo>();
+            foreach (var t in model.TypesByDefinitionIndex)
+            {
+                if (t != null && !string.IsNullOrEmpty(t.FullName))
+                    map.TryAdd((t.Assembly.ShortName, t.FullName), t);
+            }
+            return Interlocked.CompareExchange(ref typesByScope, map, null) ?? map;
+        }
+
+        private sealed class ModuleMemberResolver(AssemblyShims owner, ModuleDef module) : IAssemblyModuleResolver
+        {
+            private readonly Dictionary<FieldInfo, IField> fieldCache = [];
+            private readonly Dictionary<MethodBase, IMethod> methodCache = [];
+            private readonly Dictionary<string, CilBody> unsupportedBodies = new(StringComparer.Ordinal);
+            private IMethod unsupportedExceptionCtor;
+
+            public ModuleDef Module => module;
+
+            public TypeSig ResolveTypeSig(TypeInfo type)
+            {
+                lock (module)
+                    return owner.GetTypeSig(module, type);
+            }
+
+            public TypeSig ResolveTypeSig(ITypeDefOrRef typeToken)
+            {
+                if (typeToken == null)
+                    return null;
+                if (typeToken is TypeSpec ts)
+                    return ts.TypeSig;
+                if (typeToken.DeclaringType == null && TryGetCorLibPrimitiveSig(module, typeToken.Namespace, typeToken.Name) is { } prim)
+                    return prim;
+
+                if (TryLookupTypeInfo(typeToken, out var typeInfo))
+                {
+                    lock (module)
+                        return owner.GetTypeSig(module, typeInfo);
+                }
+
+                if (typeToken is { Namespace: "System", Name.String: "RuntimeTypeHandle" or "RuntimeMethodHandle" or "RuntimeFieldHandle" })
+                    return new ValueTypeSig(typeToken);
+
+                return typeToken.ToTypeSig();
+            }
+
+            public ITypeDefOrRef ResolveType(TypeInfo type)
+            {
+                lock (module)
+                    return owner.GetTypeRef(module, type);
+            }
+
+            public IField ResolveField(FieldInfo field)
+            {
+                ArgumentNullException.ThrowIfNull(field);
+                lock (module)
+                {
+                    if (fieldCache.TryGetValue(field, out var cached))
+                        return cached;
+
+                    IField resolved;
+                    if (!field.DeclaringType.IsGenericType)
+                    {
+                        if (owner.fieldsByModule.TryGetValue(module, out var localFields) && localFields.TryGetValue(field, out var localField))
+                            resolved = localField;
+                        else
+                            resolved = new MemberRefUser(
+                                module,
+                                field.Name,
+                                new FieldSig(owner.GetTypeSig(module, field.FieldType)),
+                                owner.GetTypeRef(module, field.DeclaringType)
+                            );
+                    }
+                    else
+                    {
+                        var openField = field.RootDefinition;
+                        resolved = new MemberRefUser(
+                            module,
+                            field.Name,
+                            new FieldSig(owner.GetTypeSig(module, openField.FieldType)),
+                            owner.GetTypeRef(module, field.DeclaringType)
+                        );
+                    }
+
+                    fieldCache.Add(field, resolved);
+                    return resolved;
+                }
+            }
+
+            public IMethod ResolveMethod(MethodBase method)
+            {
+                ArgumentNullException.ThrowIfNull(method);
+                lock (module)
+                {
+                    if (methodCache.TryGetValue(method, out var cached))
+                        return cached;
+
+                    var uninstantiated = method.IsConstructedGenericMethod ? method.GetGenericMethodDefinition() : method;
+                    IMethodDefOrRef defOrRef;
+                    if (!uninstantiated.DeclaringType.IsGenericType)
+                    {
+                        if (
+                            owner.methodsByModule.TryGetValue(module, out var localMethods)
+                            && localMethods.TryGetValue(uninstantiated, out var localMethod)
+                        )
+                            defOrRef = localMethod;
+                        else
+                            defOrRef = new MemberRefUser(
+                                module,
+                                uninstantiated.Name,
+                                owner.GetMethodSig(module, uninstantiated),
+                                owner.GetTypeRef(module, uninstantiated.DeclaringType)
+                            );
+                    }
+                    else
+                    {
+                        var rootDef = uninstantiated.RootDefinition;
+                        defOrRef = new MemberRefUser(
+                            module,
+                            rootDef.Name,
+                            owner.GetMethodSig(module, rootDef),
+                            owner.GetTypeRef(module, uninstantiated.DeclaringType)
+                        );
+                    }
+
+                    IMethod resolved = method.IsConstructedGenericMethod
+                        ? new MethodSpecUser(
+                            defOrRef,
+                            new GenericInstMethodSig(method.GetGenericArguments().Select(a => owner.GetTypeSig(module, a)).ToArray())
+                        )
+                        : defOrRef;
+
+                    methodCache.Add(method, resolved);
+                    return resolved;
+                }
+            }
+
+            public TypeSig TryGetEnumUnderlyingTypeSig(ITypeDefOrRef type)
+            {
+                if (type == null)
+                    return null;
+                if (TryLookupTypeInfo(type, out var typeInfo) && typeInfo.IsEnum)
+                {
+                    lock (module)
+                        return owner.GetTypeSig(module, typeInfo.GetEnumUnderlyingType());
+                }
+                if (type is TypeDef { IsEnum: true } localEnum)
+                    return localEnum.GetEnumUnderlyingType();
+                lock (module)
+                {
+                    if (type.ResolveTypeDef() is { IsEnum: true } resolvedEnum)
+                        return new Importer(module, ImporterOptions.TryToUseTypeDefs).Import(resolvedEnum.GetEnumUnderlyingType());
+                }
+                return null;
+            }
+
+            public CilBody CreateUnsupportedBody(string reason)
+            {
+                reason ??= string.Empty;
+                lock (module)
+                {
+                    if (unsupportedBodies.TryGetValue(reason, out var cached))
+                        return cached;
+
+                    if (unsupportedExceptionCtor == null)
+                    {
+                        var exTypeRef =
+                            owner.unsupportedMethodException != null ? module.Import(owner.unsupportedMethodException)
+                            : owner.model.TypesByFullName.TryGetValue("System.NotSupportedException", out var nse) ? owner.GetTypeRef(module, nse)
+                            : new TypeRefUser(module, "System", "NotSupportedException", module.CorLibTypes.AssemblyRef);
+                        unsupportedExceptionCtor = new MemberRefUser(
+                            module,
+                            ".ctor",
+                            MethodSig.CreateInstance(module.CorLibTypes.Void, module.CorLibTypes.String),
+                            exTypeRef
+                        );
+                    }
+
+                    var body = new CilBody { MaxStack = 1 };
+                    body.Instructions.Add(OpCodes.Ldstr.ToInstruction(reason));
+                    body.Instructions.Add(OpCodes.Newobj.ToInstruction(unsupportedExceptionCtor));
+                    body.Instructions.Add(OpCodes.Throw.ToInstruction());
+                    unsupportedBodies.Add(reason, body);
+                    return body;
+                }
+            }
+
+            private bool TryLookupTypeInfo(ITypeDefOrRef typeToken, out TypeInfo typeInfo)
+            {
+                var fullName = typeToken.FullName.Replace('/', '+');
+                var rootToken = typeToken;
+                while (rootToken.DeclaringType is { } parentType)
+                    rootToken = parentType;
+                var scopeName = rootToken.Scope?.ScopeName ?? string.Empty;
+                if (!scopeName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    scopeName += ".dll";
+                if (owner.EnsureTypeLookup().TryGetValue((scopeName, fullName), out typeInfo))
+                    return true;
+                return owner.model.TypesByFullName.TryGetValue(fullName, out typeInfo);
+            }
         }
     }
 }

@@ -18,6 +18,8 @@ internal sealed class AnalysisLog : IDisposable
             Cancellation.Value = cancellationToken.Value;
     }
 
+    internal static CancellationToken CancellationToken => Cancellation.Value;
+
     internal static void CheckCancellation() => Cancellation.Value.ThrowIfCancellationRequested();
 
     internal static void WriteLine(string message = "")

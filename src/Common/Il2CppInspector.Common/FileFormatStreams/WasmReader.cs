@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+
 namespace Il2CppInspector;
 
 /// <summary>Reads statically linked wasm32 modules and their initialized linear memory.</summary>
@@ -7,6 +9,27 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
     // pointers intact and tag code offsets above that space for the shared analysis model.
     internal const ulong CodeAddressBase = 0x1_0000_0000;
     private readonly List<Function> _functions = [];
+    private readonly List<FunctionType> _types = [];
+    private readonly List<Global> _globals = [];
+    private readonly List<Table> _tables = [];
+    private readonly List<byte> _elementTypes = [];
+    private readonly HashSet<uint> _referencedFunctions = [];
+    internal IReadOnlyList<Function> Functions => _functions;
+    internal IReadOnlyList<FunctionType> FunctionTypes => _types;
+    internal IReadOnlyList<Global> Globals => _globals;
+    internal IReadOnlyList<Table> Tables => _tables;
+    internal IReadOnlyList<byte> ElementTypes => _elementTypes;
+    internal int MemoryCount { get; private set; }
+    internal ulong InitialMemorySize { get; private set; }
+    internal uint? DataCount { get; private set; }
+    internal IReadOnlySet<uint> ReferencedFunctions => _referencedFunctions;
+
+    internal readonly record struct FunctionType(ImmutableArray<byte> Parameters, ImmutableArray<byte> Results);
+
+    internal readonly record struct Table(byte Type, uint Minimum);
+
+    internal readonly record struct LocalGroup(uint Count, byte Type);
+
     private Section _dataSection;
     private readonly Dictionary<uint, uint> _table = [];
     private readonly Dictionary<string, Symbol> _symbols = [];
@@ -19,9 +42,9 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
     public override int Bits => 32;
     public override ulong ImageBase => 0;
 
-    private readonly record struct Function(uint Start, uint End);
+    internal sealed record Function(uint TypeIndex, uint Start, uint End, ImmutableArray<LocalGroup> Locals, string ImportModule, string ImportName);
 
-    private readonly record struct Global(byte Type, bool Mutable, uint? Value);
+    internal readonly record struct Global(byte Type, bool Mutable, uint? Value);
 
     protected override bool Init()
     {
@@ -37,8 +60,6 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
         var bytes = ReadBytes(0, (int)Length);
         var reader = new ModuleReader(bytes, 8, bytes.Length);
         var functionTypes = new List<uint>();
-        var globals = new List<Global>();
-        var tables = new List<uint>();
         var exports = new List<(string Name, byte Kind, uint Index)>();
         var segments = new List<(uint Address, int Offset, int Length)>();
         var types = 0u;
@@ -92,34 +113,33 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                     {
                         if (section.Byte() != 0x60)
                             throw new NotSupportedException("WebAssembly GC/recursive types are not supported; expected a function type.");
-                        ReadValueTypes(section);
-                        ReadValueTypes(section);
+                        _types.Add(new FunctionType(ReadValueTypes(section), ReadValueTypes(section)));
                     }
                     break;
                 case 2:
                     var imports = section.Count();
                     for (var i = 0u; i < imports; i++)
                     {
-                        _ = section.Name();
-                        _ = section.Name();
+                        var importModule = section.Name();
+                        var importName = section.Name();
                         switch (section.Byte())
                         {
                             case 0:
                                 functionTypes.Add(TypeIndex(section, types));
-                                _functions.Add(default);
+                                _functions.Add(new Function(functionTypes[^1], 0, 0, [], importModule, importName));
                                 importedFunctions++;
                                 break;
                             case 1:
-                                tables.Add(ReadTable(section));
+                                _tables.Add(ReadTable(section));
                                 break;
                             case 2:
                                 memorySize = ReadMemory(section, ref memories);
                                 break;
                             case 3:
-                                globals.Add(ReadGlobalType(section));
+                                _globals.Add(ReadGlobalType(section));
                                 break;
                             case 4:
-                                ReadTag(section, types);
+                                ReadTag(section, _types);
                                 tagCount++;
                                 break;
                             default:
@@ -135,7 +155,7 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                 case 4:
                     var tableCount = section.Count();
                     for (var i = 0u; i < tableCount; i++)
-                        tables.Add(ReadTable(section));
+                        _tables.Add(ReadTable(section));
                     break;
                 case 5:
                     var memoryCount = section.Count();
@@ -147,10 +167,10 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                     for (var i = 0u; i < globalCount; i++)
                     {
                         var global = ReadGlobalType(section);
-                        var value = ReadConstant(section, globals, functionTypes.Count, out var type);
+                        var value = ReadConstant(section, functionTypes.Count, out var type);
                         if (type != global.Type)
                             throw new InvalidDataException("WebAssembly global initializer does not match its declared type.");
-                        globals.Add(global with { Value = value });
+                        _globals.Add(global with { Value = value });
                     }
                     break;
                 case 7:
@@ -168,7 +188,7 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                     startFunction = section.U32();
                     break;
                 case 9:
-                    ReadElements(section, globals, tables, functionTypes.Count);
+                    ReadElements(section, functionTypes.Count);
                     break;
                 case 10:
                     var bodyCount = section.Count();
@@ -179,17 +199,28 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                         AnalysisLog.CheckCancellation();
                         var body = section.Slice(section.U32());
                         var locals = body.Count();
-                        ulong localCount = 0;
+                        ulong localCount = (uint)_types[(int)functionTypes[importedFunctions + (int)i]].Parameters.Length;
+                        var localGroups = ImmutableArray.CreateBuilder<LocalGroup>();
                         for (var j = 0u; j < locals; j++)
                         {
-                            localCount += body.U32();
+                            var count = body.U32();
+                            localCount += count;
                             if (localCount > uint.MaxValue)
                                 throw new InvalidDataException("WebAssembly function local count exceeds the wasm32 index range.");
-                            ReadValueType(body);
+                            var localType = ReadValueType(body);
+                            if (count != 0)
+                                localGroups.Add(new LocalGroup(count, localType));
                         }
                         if (body.AtEnd || bytes[body.End - 1] != 0x0B)
                             throw new InvalidDataException("WebAssembly function body is empty or has no terminating end opcode.");
-                        var function = new Function((uint)body.Position, (uint)body.End);
+                        var function = new Function(
+                            functionTypes[importedFunctions + (int)i],
+                            (uint)body.Position,
+                            (uint)body.End,
+                            localGroups.ToImmutable(),
+                            null,
+                            null
+                        );
                         _functions.Add(function);
                         _functionEnds.Add(CodeAddressBase + function.Start, CodeAddressBase + function.End);
                         body.SkipRemaining();
@@ -209,7 +240,7 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                         var memory = flags == 2 ? section.U32() : 0;
                         if (memories == 0 || memory != 0)
                             throw new InvalidDataException($"WebAssembly data segment {i} refers to an invalid memory index {memory}.");
-                        var address = ReadOffset(section, globals, functionTypes.Count);
+                        var address = ReadOffset(section, functionTypes.Count);
                         var length = section.U32();
                         if ((ulong)address + length > memorySize)
                             throw new InvalidDataException($"WebAssembly data segment {i} extends beyond the initial linear memory.");
@@ -225,7 +256,7 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                     var tags = section.Count();
                     for (var i = 0u; i < tags; i++)
                     {
-                        ReadTag(section, types);
+                        ReadTag(section, _types);
                         tagCount++;
                     }
                     break;
@@ -235,22 +266,33 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
         }
         if (_functions.Count != functionTypes.Count || (dataCount.HasValue && dataCount.Value != segmentCount))
             throw new InvalidDataException("WebAssembly function/code or data/data-count section counts do not match.");
-        if (startFunction.HasValue && startFunction.Value >= _functions.Count)
-            throw new InvalidDataException("WebAssembly start function index is out of range.");
+        if (startFunction.HasValue)
+        {
+            if (startFunction.Value >= _functions.Count)
+                throw new InvalidDataException("WebAssembly start function index is out of range.");
+            var startType = _types[(int)_functions[(int)startFunction.Value].TypeIndex];
+            if (!startType.Parameters.IsEmpty || !startType.Results.IsEmpty)
+                throw new InvalidDataException("WebAssembly start function must have no parameters and no results.");
+        }
 
+        MemoryCount = memories;
+        InitialMemorySize = memorySize;
+        DataCount = dataCount;
         foreach (var (name, kind, index) in exports)
         {
             var count = kind switch
             {
                 0 => _functions.Count,
-                1 => tables.Count,
+                1 => _tables.Count,
                 2 => memories,
-                3 => globals.Count,
+                3 => _globals.Count,
                 4 => tagCount,
                 _ => -1,
             };
             if (index >= count)
                 throw new InvalidDataException($"WebAssembly export '{name}' has an invalid kind or index.");
+            if (kind == 0)
+                _referencedFunctions.Add(index);
             if (kind == 0 && index >= importedFunctions)
             {
                 if (name.StartsWith("dynCall_", StringComparison.Ordinal))
@@ -274,7 +316,7 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
                     }
                 );
             }
-            else if (kind == 3 && globals[(int)index] is { Type: 0x7F, Mutable: false, Value: uint address })
+            else if (kind == 3 && _globals[(int)index] is { Type: 0x7F, Mutable: false, Value: uint address })
                 _symbols.Add(
                     name,
                     new Symbol
@@ -330,7 +372,11 @@ public sealed partial class WasmReader : FileFormatStream<WasmReader>
 
     internal ulong GetFunctionEnd(ulong address) => address == 0 ? 0 : _functionEnds[address];
 
+    internal bool TryGetTableFunction(uint slot, out uint functionIndex) => _table.TryGetValue(slot, out functionIndex);
+
     internal bool IsFunctionIndex(uint index) => index < _functions.Count;
+
+    internal ArraySegment<byte> GetImageBuffer() => TryGetBuffer(out var buffer) ? buffer : new(ToArray());
 
     public override uint[] GetFunctionTable() => _functions.Where(static f => f.End != 0).Select(static f => f.Start).ToArray();
 

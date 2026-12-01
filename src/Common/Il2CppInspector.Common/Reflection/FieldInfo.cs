@@ -19,6 +19,7 @@ namespace Il2CppInspector.Reflection
 
         // Root definition: the field with Definition != null
         protected readonly FieldInfo rootDefinition;
+        internal FieldInfo RootDefinition => rootDefinition;
 
         // Offsets for reference types start at 0x8 or 0x10 due to Il2CppObject "header" containing 2 pointers
         // Value types don't have this header but the offsets are still stored as starting at 0x8 or 0x10, so we have to subtract this

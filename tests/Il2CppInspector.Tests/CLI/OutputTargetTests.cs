@@ -16,6 +16,15 @@ internal static class OutputTargetTests
             RunCli(["--unity-version", "2022.3.5b1"]).Contains("only final (f) and patch (p) releases are supported"),
             "CLI rejects a prerelease override before loading input files, including when no script target is selected"
         );
+        Check(
+            RunCli(["-t", "RecoverIL"]).Contains("Binary file not found") && RunCli(["-t", "recover-il"]).Contains("Binary file not found"),
+            "CLI accepts RecoverIL and recover-il targets and forwards method-body recovery to AnalysisRunner"
+        );
+        Check(
+            RunCli(["-t", "IDA", "-t", "RecoverIL"]).Contains("cannot be combined")
+                && RunCli(["-t", "recover-il", "-t", "Debug"]).Contains("cannot be combined"),
+            "CLI rejects combining RecoverIL with IDA, Ghidra, BinaryNinja or Debug before loading input files"
+        );
 
         string RunCli(string[] targets)
         {

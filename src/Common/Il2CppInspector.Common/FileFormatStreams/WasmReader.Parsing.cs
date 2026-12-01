@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 
 namespace Il2CppInspector;
@@ -67,26 +68,32 @@ public sealed partial class WasmReader
         return index;
     }
 
-    private static void ReadTag(ModuleReader reader, uint types)
+    private static void ReadTag(ModuleReader reader, List<FunctionType> types)
     {
         if (reader.Byte() != 0)
             throw new InvalidDataException("WebAssembly exception tag has an invalid attribute; expected zero.");
-        _ = TypeIndex(reader, types);
+        if (!types[(int)TypeIndex(reader, (uint)types.Count)].Results.IsEmpty)
+            throw new InvalidDataException("WebAssembly exception tag signature must have no results.");
     }
 
     private static byte ReadValueType(ModuleReader reader)
     {
         var type = reader.Byte();
-        if (type is not (0x7F or 0x7E or 0x7D or 0x7C or 0x7B or 0x70 or 0x6F))
-            throw new NotSupportedException($"WebAssembly value type 0x{type:X2} is not supported.");
-        return type;
+        return type switch
+        {
+            0x7F or 0x7E or 0x7D or 0x7C or 0x7B or 0x70 or 0x6F => type,
+            >= 0x63 and <= 0x74 => throw new NotSupportedException($"WebAssembly extension value type 0x{type:X2} is not supported."),
+            _ => throw new InvalidDataException($"Invalid WebAssembly value type 0x{type:X2}."),
+        };
     }
 
-    private static void ReadValueTypes(ModuleReader reader)
+    private static ImmutableArray<byte> ReadValueTypes(ModuleReader reader)
     {
         var count = reader.Count();
+        var types = ImmutableArray.CreateBuilder<byte>((int)count);
         for (var i = 0u; i < count; i++)
-            ReadValueType(reader);
+            types.Add(ReadValueType(reader));
+        return types.MoveToImmutable();
     }
 
     private static Global ReadGlobalType(ModuleReader reader)
@@ -100,7 +107,7 @@ public sealed partial class WasmReader
 
     private static uint ReadLimits(ModuleReader reader, bool memory)
     {
-        var flags = reader.U32();
+        var flags = reader.Byte();
         if ((flags & 4) != 0)
             throw new NotSupportedException("WebAssembly memory64/table64 is not supported; expected wasm32 limits.");
         if (flags > 3 || (!memory && flags > 1) || flags == 2)
@@ -112,11 +119,12 @@ public sealed partial class WasmReader
         return minimum;
     }
 
-    private static uint ReadTable(ModuleReader reader)
+    private static Table ReadTable(ModuleReader reader)
     {
-        if (reader.Byte() != 0x70)
-            throw new NotSupportedException("WebAssembly tables must contain funcref entries.");
-        return ReadLimits(reader, memory: false);
+        var type = reader.Byte();
+        if (type is not (0x70 or 0x6F))
+            throw new NotSupportedException("WebAssembly tables must contain funcref or externref entries.");
+        return new Table(type, ReadLimits(reader, memory: false));
     }
 
     private static ulong ReadMemory(ModuleReader reader, ref int memories)
@@ -126,7 +134,7 @@ public sealed partial class WasmReader
         return (ulong)ReadLimits(reader, memory: true) * 65536;
     }
 
-    private static uint? ReadConstant(ModuleReader reader, List<Global> globals, int functions, out byte type)
+    private uint? ReadConstant(ModuleReader reader, int functions, out byte type)
     {
         uint? value = null;
         switch (reader.Byte())
@@ -149,40 +157,49 @@ public sealed partial class WasmReader
                 break;
             case 0x23: // global.get
                 var index = reader.U32();
-                if (index >= globals.Count || globals[(int)index].Mutable)
+                if (index >= _globals.Count || _globals[(int)index].Mutable)
                     throw new InvalidDataException("WebAssembly constant expression requires an existing immutable global.");
-                var global = globals[(int)index];
+                var global = _globals[(int)index];
                 type = global.Type;
                 value = global.Value;
                 break;
             case 0xD0: // ref.null
-                type = reader.Byte();
-                if (type is not (0x70 or 0x6F))
-                    throw new NotSupportedException("WebAssembly typed null references are not supported.");
+                var heapType = reader.Signed(33);
+                type = heapType switch
+                {
+                    -16 => 0x70,
+                    -17 => 0x6F,
+                    >= 0 when heapType < _types.Count => throw new NotSupportedException("WebAssembly typed null references are not supported."),
+                    >= -28 and <= -12 => throw new NotSupportedException("WebAssembly GC/exception null references are not supported."),
+                    _ => throw new InvalidDataException($"Invalid WebAssembly reference heap type {heapType}."),
+                };
                 break;
             case 0xD2: // ref.func
                 type = 0x70;
                 value = reader.U32();
                 if (value >= functions)
                     throw new InvalidDataException("WebAssembly ref.func index is out of range.");
+                _referencedFunctions.Add(value.Value);
                 break;
+            case 0x0B:
+                throw new InvalidDataException("WebAssembly constant expression cannot be empty.");
             default:
-                throw new NotSupportedException("WebAssembly initializer is not a supported constant expression.");
+                throw new InvalidDataException("WebAssembly initializer is not a valid constant expression.");
         }
         if (reader.Byte() != 0x0B)
-            throw new NotSupportedException("WebAssembly extended constant expressions are not supported; expected end after the initializer.");
+            throw new InvalidDataException("WebAssembly constant expression must contain a single instruction followed by end.");
         return value;
     }
 
-    private static uint ReadOffset(ModuleReader reader, List<Global> globals, int functions)
+    private uint ReadOffset(ModuleReader reader, int functions)
     {
-        var value = ReadConstant(reader, globals, functions, out var type);
+        var value = ReadConstant(reader, functions, out var type);
         if (type != 0x7F)
             throw new InvalidDataException("WebAssembly segment offset must be an i32 constant expression.");
         return value ?? throw new NotSupportedException("WebAssembly segment offset depends on an imported global whose value is unavailable.");
     }
 
-    private void ReadElements(ModuleReader reader, List<Global> globals, List<uint> tables, int functions)
+    private void ReadElements(ModuleReader reader, int functions)
     {
         var count = reader.Count();
         for (var i = 0u; i < count; i++)
@@ -196,31 +213,45 @@ public sealed partial class WasmReader
                 );
             var active = (flags & 1) == 0;
             var table = active && (flags & 2) != 0 ? reader.U32() : 0;
-            var offset = active ? ReadOffset(reader, globals, functions) : 0;
-            if (active && table >= tables.Count)
+            var offset = active ? ReadOffset(reader, functions) : 0;
+            if (active && table >= _tables.Count)
                 throw new InvalidDataException("WebAssembly element segment table index is out of range.");
-            if (active && table != 0)
-                throw new NotSupportedException("WebAssembly function pointers require the primary indirect function table (table 0).");
             var expressions = (flags & 4) != 0;
-            if (flags is not (0 or 4) && reader.Byte() != (expressions ? 0x70 : 0))
-                throw new InvalidDataException("WebAssembly element segment must contain function references.");
+            var elementType = (byte)0x70;
+            if (flags is not (0 or 4))
+            {
+                var encodedType = reader.Byte();
+                if (expressions)
+                {
+                    if (encodedType is not (0x70 or 0x6F))
+                        throw new NotSupportedException("WebAssembly element segment reference type is not supported.");
+                    elementType = encodedType;
+                }
+                else if (encodedType != 0)
+                    throw new InvalidDataException("WebAssembly element kind must be zero (function).");
+            }
+            _elementTypes.Add(elementType);
+            if (active && elementType != _tables[(int)table].Type)
+                throw new InvalidDataException("WebAssembly element segment type does not match its table.");
             var entries = reader.Count();
-            if (active && (ulong)offset + entries > tables[(int)table])
+            if (active && (ulong)offset + entries > _tables[(int)table].Minimum)
                 throw new InvalidDataException("WebAssembly element segment extends beyond its initial table.");
             for (var j = 0u; j < entries; j++)
             {
                 uint? index;
                 if (expressions)
                 {
-                    index = ReadConstant(reader, globals, functions, out var type);
-                    if (type != 0x70)
-                        throw new InvalidDataException("WebAssembly element initializer must produce a function reference.");
+                    index = ReadConstant(reader, functions, out var type);
+                    if (type != elementType)
+                        throw new InvalidDataException("WebAssembly element initializer must match its segment reference type.");
                 }
                 else
                     index = reader.U32();
                 if (index.HasValue && index.Value >= functions)
                     throw new InvalidDataException("WebAssembly element function index is out of range.");
-                if (active)
+                if (index.HasValue)
+                    _referencedFunctions.Add(index.Value);
+                if (active && table == 0 && elementType == 0x70)
                 {
                     if (index.HasValue)
                         _table[offset + j] = index.Value;
@@ -300,6 +331,12 @@ public sealed partial class WasmReader
             var result = new ModuleReader(bytes, Position, Position + (int)length);
             Position += (int)length;
             return result;
+        }
+
+        internal ReadOnlySpan<byte> Bytes(uint length)
+        {
+            var slice = Slice(length);
+            return bytes.AsSpan(slice.Position, (int)length);
         }
 
         internal string Name()

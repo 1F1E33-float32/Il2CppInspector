@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using Il2CppInspector.Analysis;
+using Il2CppInspector.Managed.Pipeline;
 using Il2CppInspector.Outputs;
 using Il2CppInspector.Plugins;
 
@@ -111,8 +112,9 @@ internal static class Program
                         return null;
                     }
 
-                    var availableTargets = PythonScript.GetAvailableTargets().Append("Debug").ToArray();
-                    var target = availableTargets.FirstOrDefault(t => t.Equals(value, StringComparison.OrdinalIgnoreCase));
+                    var availableTargets = PythonScript.GetAvailableTargets().Concat(["Debug", AnalysisRequest.RecoverIlTarget]).ToArray();
+                    var normalizedValue = value.Equals("recover-il", StringComparison.OrdinalIgnoreCase) ? AnalysisRequest.RecoverIlTarget : value;
+                    var target = availableTargets.FirstOrDefault(t => t.Equals(normalizedValue, StringComparison.OrdinalIgnoreCase));
                     if (target is null)
                     {
                         Console.Error.WriteLine($"Unknown output target: {value}");
@@ -122,6 +124,8 @@ internal static class Program
                     }
                     if (!opts.Targets.Contains(target))
                         opts.Targets.Add(target);
+                    if (target == AnalysisRequest.RecoverIlTarget)
+                        opts.MethodBodyRecovery = ManagedRecoveryPipeline.RecoveryHost;
                     break;
                 case "--unity-version":
                     if (!NeedValue())
@@ -196,13 +200,14 @@ Options:
                             Supports PE, ELF, Mach-O, NSO and WebAssembly (.wasm)
   -m, --metadata <file>     global-metadata.dat file (ignored by embedded-metadata plugins)
   -o, --output <dir>        Output directory (default: output)
-  -t, --target <t>          Output target: IDA, BinaryNinja, Ghidra, Debug
-                            Repeat to select multiple targets: -t IDA -t Debug
+  -t, --target <t>          Output target: IDA, BinaryNinja, Ghidra, Debug, RecoverIL
+                            Repeat to combine IDA, BinaryNinja, Ghidra and Debug
+                            RecoverIL is mutually exclusive with other targets (WebAssembly)
                             IDA also writes an _t.py script for idat (tqdm, q, resume)
                             --script-target remains an alias
                             Debug: PE -> PDB (x64); ELF/Mach-O -> DWARF
                             DWARF supports little-endian x86/x64/ARM/ARM64 images
-                            WebAssembly: DummyDll and IDA scripts/types/JSON; no Debug
+                            WebAssembly: DummyDll, ManagedDll (RecoverIL) and IDA scripts; no Debug
       --startup-metadata <f> Plugin startup metadata (auto-detected beside metadata)
                             Unused input files are ignored according to the plugin
       --game <id>           Game plugin: NAME_REGION_PLATFORM_VERSION
@@ -219,6 +224,7 @@ Options:
 
 Output structure:
   <output>/DummyDll/                .NET assembly shim DLLs
+  <output>/ManagedDll/              .NET assemblies with recovered CIL bodies (RecoverIL)
   <output>/Script_<t>/il2cpp.py     Python script for IDA, Ghidra or BinaryNinja
   <output>/Script_<t>/il2cpp.h      C++ type header (omitted with Debug)
   <output>/Script_<t>/il2cpp.json   JSON metadata

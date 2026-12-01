@@ -215,6 +215,13 @@ namespace Il2CppInspector.Reflection
                 Report("Type references");
             }
 
+            // Re-index nested TypeDefs under their qualified Outer+Inner FullName now that DeclaringType TypeRefs are resolved.
+            foreach (var definedType in TypesByDefinitionIndex)
+            {
+                if (definedType is { IsNested: true, FullName: { } nestedFullName })
+                    TypesByFullName[nestedFullName] = definedType;
+            }
+
             if (package.Metadata.HasGameAdapter)
                 GameLayouts = package.Metadata.GamePlugin.CreateTypeLayouts(this);
             Report("Type layouts", force: true);

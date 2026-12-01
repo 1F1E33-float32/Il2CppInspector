@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="../../src/CLI/ProgressBar.cs" Link="CLI/ProgressBar.cs" />
     <ProjectReference Include="../../src/Common/Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+    <ProjectReference Include="../../src/Common/Il2CppInspector.Managed/Il2CppInspector.Managed.csproj" />
     <ProjectReference Include="../../src/Plugins/*/*.csproj" />
   </ItemGroup>
 </Project>

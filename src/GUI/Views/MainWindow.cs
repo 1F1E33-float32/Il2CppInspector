@@ -10,14 +10,17 @@ using Il2CppInspector.Analysis;
 using Il2CppInspector.GUI.Controls;
 using Il2CppInspector.GUI.Models;
 using Il2CppInspector.GUI.Theme;
+using Il2CppInspector.Managed.Pipeline;
 using Il2CppInspector.Plugins;
 
 namespace Il2CppInspector.GUI.Views;
 
 internal sealed partial class MainWindow : Window
 {
-    private static readonly string[] Targets = ["IDA", "Ghidra", "BinaryNinja", "Debug"];
-    private readonly bool[] _targets = new bool[4];
+    private static readonly string[] Targets = ["IDA", "Ghidra", "BinaryNinja", "Debug", AnalysisRequest.RecoverIlTarget];
+    private const int RecoverIlTargetIndex = 4;
+    private readonly bool[] _targets = new bool[5];
+    private readonly Button[] _targetButtons = new Button[5];
     private readonly GamePicker _picker = new();
     private readonly TextBox _binary = Ui.Input("GameAssembly.dll, libil2cpp.so or .wasm");
     private readonly TextBox _metadata = Ui.Input("global-metadata.dat");
@@ -136,9 +139,24 @@ internal sealed partial class MainWindow : Window
             segment.Classes.Add("segment");
             segment.Click += (_, _) =>
             {
-                _targets[target] = !_targets[target];
-                segment.Classes.Set("active", _targets[target]);
+                bool next = !_targets[target];
+                if (next)
+                {
+                    if (target == RecoverIlTargetIndex)
+                    {
+                        for (int i = 0; i < RecoverIlTargetIndex; i++)
+                            _targets[i] = false;
+                    }
+                    else
+                    {
+                        _targets[RecoverIlTargetIndex] = false;
+                    }
+                }
+                _targets[target] = next;
+                for (int i = 0; i < Targets.Length; i++)
+                    _targetButtons[i].Classes.Set("active", _targets[i]);
             };
+            _targetButtons[index] = segment;
             segments.Children.Add(segment);
         }
         Border track = new()
@@ -265,6 +283,7 @@ internal sealed partial class MainWindow : Window
                 OutputDir = NormalizedPath(_output) ?? throw new ArgumentException("An output directory is required."),
                 UnityVersion = OptionalText(_unityVersion),
                 ImageBase = OptionalText(_imageBase),
+                MethodBodyRecovery = _targets[RecoverIlTargetIndex] ? ManagedRecoveryPipeline.RecoveryHost : null,
                 Targets = Targets.Where((_, index) => _targets[index]).ToList(),
             };
             foreach ((AnalysisJob job, _) in _jobs)

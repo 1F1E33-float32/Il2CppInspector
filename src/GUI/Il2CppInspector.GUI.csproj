@@ -9,6 +9,7 @@
     <PackageReference Include="Avalonia.Desktop" Version="12.2.0" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.0" />
     <ProjectReference Include="../Common/Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+    <ProjectReference Include="../Common/Il2CppInspector.Managed/Il2CppInspector.Managed.csproj" />
     <GamePluginProjects Include="../Plugins/*/*.csproj" />
     <ProjectReference Include="@(GamePluginProjects)" ReferenceOutputAssembly="false" />
   </ItemGroup>

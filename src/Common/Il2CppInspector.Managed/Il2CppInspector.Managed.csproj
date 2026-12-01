@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <InternalsVisibleTo Include="Il2CppInspector.Tests" />
+    <ProjectReference Include="../Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+  </ItemGroup>
+</Project>

@@ -46,8 +46,13 @@ namespace Il2CppInspector.Reflection
                 return;
             if (Assembly.Model.GameLayouts is not { } layouts)
                 return;
-            gameLayoutResolved = true;
-            layouts.Bind(this);
+            lock (Assembly.Model)
+            {
+                if (gameLayoutResolved)
+                    return;
+                layouts.Bind(this);
+                gameLayoutResolved = true;
+            }
         }
 
         internal void SetGameLayoutGroup(int group)
@@ -170,13 +175,16 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredConstructors != null)
-                    return declaredConstructors.AsReadOnly();
+                var existing = declaredConstructors;
+                if (existing != null)
+                    return existing.AsReadOnly();
                 if (genericTypeDefinition != null)
                 {
-                    var result = genericTypeDefinition.DeclaredConstructors.Select(GetConstructorByDefinition).ToList();
-                    declaredConstructors = result;
-                    return result.AsReadOnly();
+                    lock (this)
+                    {
+                        existing = declaredConstructors ??= genericTypeDefinition.DeclaredConstructors.Select(GetConstructorByDefinition).ToList();
+                    }
+                    return existing.AsReadOnly();
                 }
                 return new List<ConstructorInfo>().AsReadOnly();
             }
@@ -187,13 +195,16 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredEvents != null)
-                    return declaredEvents.AsReadOnly();
+                var existing = declaredEvents;
+                if (existing != null)
+                    return existing.AsReadOnly();
                 if (genericTypeDefinition != null)
                 {
-                    var result = genericTypeDefinition.DeclaredEvents.Select(c => new EventInfo(c, this)).ToList();
-                    declaredEvents = result;
-                    return result.AsReadOnly();
+                    lock (this)
+                    {
+                        existing = declaredEvents ??= genericTypeDefinition.DeclaredEvents.Select(c => new EventInfo(c, this)).ToList();
+                    }
+                    return existing.AsReadOnly();
                 }
                 return new List<EventInfo>().AsReadOnly();
             }
@@ -204,13 +215,16 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredFields != null)
-                    return declaredFields.AsReadOnly();
+                var existing = declaredFields;
+                if (existing != null)
+                    return existing.AsReadOnly();
                 if (genericTypeDefinition != null)
                 {
-                    var result = genericTypeDefinition.DeclaredFields.Select(c => new FieldInfo(c, this)).ToList();
-                    declaredFields = result;
-                    return result.AsReadOnly();
+                    lock (this)
+                    {
+                        existing = declaredFields ??= genericTypeDefinition.DeclaredFields.Select(c => new FieldInfo(c, this)).ToList();
+                    }
+                    return existing.AsReadOnly();
                 }
                 return new List<FieldInfo>().AsReadOnly();
             }
@@ -234,13 +248,16 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredMethods != null)
-                    return declaredMethods.AsReadOnly();
+                var existing = declaredMethods;
+                if (existing != null)
+                    return existing.AsReadOnly();
                 if (genericTypeDefinition != null)
                 {
-                    var result = genericTypeDefinition.DeclaredMethods.Select(GetMethodByDefinition).ToList();
-                    declaredMethods = result;
-                    return result.AsReadOnly();
+                    lock (this)
+                    {
+                        existing = declaredMethods ??= genericTypeDefinition.DeclaredMethods.Select(GetMethodByDefinition).ToList();
+                    }
+                    return existing.AsReadOnly();
                 }
                 return new List<MethodInfo>().AsReadOnly();
             }
@@ -269,13 +286,16 @@ namespace Il2CppInspector.Reflection
         {
             get
             {
-                if (declaredProperties != null)
-                    return declaredProperties.AsReadOnly();
+                var existing = declaredProperties;
+                if (existing != null)
+                    return existing.AsReadOnly();
                 if (genericTypeDefinition != null)
                 {
-                    var result = genericTypeDefinition.DeclaredProperties.Select(c => new PropertyInfo(c, this)).ToList();
-                    declaredProperties = result;
-                    return result.AsReadOnly();
+                    lock (this)
+                    {
+                        existing = declaredProperties ??= genericTypeDefinition.DeclaredProperties.Select(c => new PropertyInfo(c, this)).ToList();
+                    }
+                    return existing.AsReadOnly();
                 }
                 return new List<PropertyInfo>().AsReadOnly();
             }
@@ -307,10 +327,16 @@ namespace Il2CppInspector.Reflection
         {
             if (genericTypeDefinition != null)
             {
-                constructedMembers ??= [];
-                if (!constructedMembers.TryGetValue(definition.RootDefinition, out var member))
-                    constructedMembers.Add(definition.RootDefinition, member = new ConstructorInfo((ConstructorInfo)definition.RootDefinition, this));
-                return (ConstructorInfo)member;
+                lock (this)
+                {
+                    constructedMembers ??= [];
+                    if (!constructedMembers.TryGetValue(definition.RootDefinition, out var member))
+                        constructedMembers.Add(
+                            definition.RootDefinition,
+                            member = new ConstructorInfo((ConstructorInfo)definition.RootDefinition, this)
+                        );
+                    return (ConstructorInfo)member;
+                }
             }
             return definition;
         }
@@ -320,9 +346,13 @@ namespace Il2CppInspector.Reflection
         {
             if (genericTypeDefinition != null)
             {
-                constructedMembers ??= [];
-                if (!constructedMembers.TryGetValue(definition.RootDefinition, out var member))
-                    constructedMembers.Add(definition.RootDefinition, member = new MethodInfo((MethodInfo)definition.RootDefinition, this));
+                MethodBase member;
+                lock (this)
+                {
+                    constructedMembers ??= [];
+                    if (!constructedMembers.TryGetValue(definition.RootDefinition, out member))
+                        constructedMembers.Add(definition.RootDefinition, member = new MethodInfo((MethodInfo)definition.RootDefinition, this));
+                }
                 if (definition.IsGenericMethod && !definition.IsGenericMethodDefinition)
                     return (MethodInfo)
                         member.MakeGenericMethod(
@@ -1109,11 +1139,14 @@ namespace Il2CppInspector.Reflection
                 throw new ArgumentException("The number of generic arguments provided does not match the generic type definition.");
             }
 
-            if (genericTypeInstances.TryGetValue(typeArguments, out var result))
+            lock (this)
+            {
+                if (genericTypeInstances.TryGetValue(typeArguments, out var result))
+                    return result;
+                result = new TypeInfo(this, typeArguments);
+                genericTypeInstances[typeArguments] = result;
                 return result;
-            result = new TypeInfo(this, typeArguments);
-            genericTypeInstances[typeArguments] = result;
-            return result;
+            }
         }
 
         public TypeInfo SubstituteGenericArguments(TypeInfo[] typeArguments, TypeInfo[] methodArguments = null)
@@ -1212,17 +1245,32 @@ namespace Il2CppInspector.Reflection
 
         public TypeInfo MakeArrayType(int rank = 1)
         {
-            generatedArrayTypes ??= [];
-            if (generatedArrayTypes.TryGetValue(rank, out var type))
+            lock (this)
+            {
+                generatedArrayTypes ??= [];
+                if (generatedArrayTypes.TryGetValue(rank, out var type))
+                    return type;
+                type = new TypeInfo(this, rank);
+                generatedArrayTypes[rank] = type;
                 return type;
-            type = new TypeInfo(this, rank);
-            generatedArrayTypes[rank] = type;
-            return type;
+            }
         }
 
-        public TypeInfo MakeByRefType() => generatedByRefType ??= new TypeInfo(this, isPointer: false);
+        public TypeInfo MakeByRefType()
+        {
+            if (generatedByRefType != null)
+                return generatedByRefType;
+            lock (this)
+                return generatedByRefType ??= new TypeInfo(this, isPointer: false);
+        }
 
-        public TypeInfo MakePointerType() => generatedPointerType ??= new TypeInfo(this, isPointer: true);
+        public TypeInfo MakePointerType()
+        {
+            if (generatedPointerType != null)
+                return generatedPointerType;
+            lock (this)
+                return generatedPointerType ??= new TypeInfo(this, isPointer: true);
+        }
 
         // Get all the other types directly referenced by this type (single level depth; no recursion)
         public List<TypeInfo> GetAllTypeReferences()

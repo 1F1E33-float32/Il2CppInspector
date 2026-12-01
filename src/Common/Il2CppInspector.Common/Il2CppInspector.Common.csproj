@@ -10,6 +10,7 @@
     <InternalsVisibleTo Include="@(GamePluginProject->'%(Filename)')" />
     <InternalsVisibleTo Include="Il2CppInspector" />
     <InternalsVisibleTo Include="Il2CppInspector.Tests" />
+    <InternalsVisibleTo Include="Il2CppInspector.Managed" />
     <ProjectReference Include="..\Bin2Object\Bin2Object.csproj" />
     <ProjectReference
       Include="..\VersionedSerialization.Generator\VersionedSerialization.Generator.csproj"

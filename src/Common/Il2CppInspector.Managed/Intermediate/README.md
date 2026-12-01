@@ -1,0 +1,15 @@
+# Intermediate representation
+
+Define the shared method representation passed between frontends, analysis, recovery and emission: instructions, values, operands, branch targets and source locations. Representation types hold data; transformation algorithms belong to their respective stages.
+
+Retain operand/result types and widths, signedness, conversion behavior, memory-access sizes, side effects and trap/exception behavior. Native addresses and managed references must remain distinguishable. Managed type, field and method operands refer to Common's existing reflection objects.
+
+The representation must express unresolved operations and their diagnostics without treating them as no-ops. It must support both architecture operations before recovery and managed operations after recovery. Keep dnlib serialization objects out of the shared representation.
+
+The implemented native representation consists of `IrMethodBody`, immutable `IrBlock` records, typed `IrValue` definitions, explicit instructions and terminators. Block parameters carry stack values across control-flow joins; every edge passes its argument tuple simultaneously. Mutable locals are declared as compact `IrLocalGroup` ranges, so a large declaration does not allocate one object per zero-initialized slot.
+
+`IrNumericOperation` distinguishes signed/unsigned arithmetic, floating comparisons, rounding, trapping/saturating conversions and reinterpretations. Its input/result value types retain widths. Floating-point constants store their bit patterns. `IrMemoryAccess` retains memory identity, offset, byte width, widening and alignment. Storage intrinsics keep growth, bounds-check, overlap and trap behavior. These operations describe source semantics; a later transformation must not weaken them.
+
+`IrFunctionTarget` carries a source function identity separately from its optional code address, import name and associated managed methods. Direct calls preserve the native signature; indirect calls retain table identity and an evaluated slot for runtime checks. `TranslationResult` belongs to `Frontends`: unsupported translations expose diagnostics without an executable partial body.
+
+Managed recovery operations in `IrManagedInstruction` (`IrNullConstant`, `IrStringLiteral`, `IrTypeToken`, `IrMethodToken`, `IrFieldToken`, `IrSlotAddress`, `IrSlotLoad`, `IrSlotStore`, `IrInitValue`, `IrFieldLoad`, `IrFieldStore`, `IrFieldAddress`, `IrStaticFieldLoad`, `IrStaticFieldStore`, `IrStaticFieldAddress`, `IrIndirectLoad`, `IrIndirectStore`, `IrPointerOffset`, `IrNewArray`, `IrArrayLength`, `IrArrayLoad`, `IrArrayStore`, `IrArrayElementAddress`, `IrNewObject`, `IrNewDelegate`, `IrBox`, `IrUnbox`, `IrTypeCheck`, `IrRuntimeClassInit`, `IrManagedCall`, `IrThrow`, `IrThrowRuntimeException`) reference Common's `TypeInfo`, `FieldInfo`, `MethodBase` and `ConstructorInfo` directly. Lifted struct values use `IrType.Aggregate`. Unrecovered native instructions and traps are wrapped in `IrUnresolvedInstruction` and `IrUnresolvedTerminator` with explicit `IrUnresolvedReason` codes and diagnostics.

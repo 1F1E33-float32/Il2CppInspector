@@ -26,6 +26,18 @@ namespace Il2CppInspector.Tests
                 case "--wasm":
                     Common.IL2CPP.WasmTests.Run(Optional(args, 1));
                     break;
+                case "--wasm-frontend":
+                    Common.Managed.WasmFrontendTests.Run(Optional(args, 1), Optional(args, 2), Optional(args, 3), Optional(args, 4));
+                    break;
+                case "--managed-analysis":
+                    Common.Managed.ManagedAnalysisTests.Run(Optional(args, 1), Optional(args, 2), Optional(args, 3));
+                    break;
+                case "--managed-recovery":
+                    Common.Managed.ManagedRecoveryTests.Run(Optional(args, 1), Optional(args, 2));
+                    break;
+                case "--managed-pipeline":
+                    Common.Managed.ManagedPipelineTests.Run(Optional(args, 1), Optional(args, 2));
+                    break;
                 case "--progress":
                     ProgressBarTests.Run(args);
                     break;
@@ -53,12 +65,13 @@ namespace Il2CppInspector.Tests
                 default:
                     throw new ArgumentException(
                         "Usage: dotnet run --project tests/Il2CppInspector.Tests -c Release -- <mode> [arguments]; "
-                            + "modes: --plugins, --serialization, --cpp-layout, --unity-headers, --metadata-version, --wasm, --progress, --cli-targets, --plugin-cli, --stock, "
+                            + "modes: --plugins, --serialization, --cpp-layout, --unity-headers, --metadata-version, --wasm, --wasm-frontend, --managed-analysis, --managed-recovery, --managed-pipeline, --progress, --cli-targets, --plugin-cli, --stock, "
                             + "--pdb-fixture, --dwarf-fixture, --dwarf-globals, --game. See README.md for arguments."
                     );
             }
         }
 
-        private static string Optional(string[] args, int index) => index < args.Length ? args[index] : null;
+        private static string Optional(string[] args, int index) =>
+            index < args.Length && !string.IsNullOrEmpty(args[index]) && args[index] != "-" ? args[index] : null;
     }
 }
