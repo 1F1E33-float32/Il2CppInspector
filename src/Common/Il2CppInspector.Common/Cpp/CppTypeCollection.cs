@@ -66,7 +66,7 @@ namespace Il2CppInspector.Cpp
         public CppTypeCollection(int wordSize)
             : this(wordSize, 8, wordSize) { }
 
-        private CppTypeCollection(int wordSize, int scalarAlignmentLimit, int longSize)
+        internal CppTypeCollection(int wordSize, int scalarAlignmentLimit, int longSize, int wcharSize = 32)
         {
             if (wordSize != 32 && wordSize != 64)
                 throw new ArgumentOutOfRangeException("Architecture word size must be 32 or 64-bit to generate C++ data");
@@ -84,6 +84,7 @@ namespace Il2CppInspector.Cpp
             Add(new CppType("unsigned short", 16));
             Add(new CppType("signed char", 8));
             Add(new CppType("unsigned char", 8));
+            Add(new CppType("wchar_t", wcharSize));
             Add(new CppType("unsigned long", longSize));
             Add(new CppType("long long", 64, scalarAlignmentLimit));
             Add(new CppType("unsigned long long", 64, scalarAlignmentLimit));
@@ -651,7 +652,8 @@ namespace Il2CppInspector.Cpp
         {
             var wordSize = declGen?.WordSize ?? 64;
             var alignmentLimit = declGen is { Architecture: "x86", InheritanceStyle: CppCompilerType.GCC } ? 4 : 8;
-            var cppTypes = new CppTypeCollection(wordSize, alignmentLimit, declGen?.WindowsAbi == true ? 32 : wordSize);
+            var windowsAbi = declGen?.WindowsAbi == true;
+            var cppTypes = new CppTypeCollection(wordSize, alignmentLimit, windowsAbi ? 32 : wordSize, windowsAbi ? 16 : 32);
 
             // Process Unity headers
             cppTypes.SetGroup("il2cpp");

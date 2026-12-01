@@ -60,9 +60,16 @@ internal sealed class CppRecordedLayoutType(int bytes, Action<CppComplexType> fi
         }
 
         var fields = Fields.Values.SelectMany(f => f).OrderBy(f => f.OffsetBytes).ToArray();
-        var packing = ExplicitLayout ? 1 : Alignment;
-        var natural = fields.Select(f => f.Type.Alignment).DefaultIfEmpty(1).Max();
-        var alignment = AlignmentBytes > 0 && (ExplicitLayout || natural < AlignmentBytes) ? $" __declspec(align({AlignmentBytes}))" : "";
+        var packing = Alignment;
+        if (ExplicitLayout)
+        {
+            // Keep natural union alignment where offsets allow it. MSVC's explicit align attribute
+            // otherwise overrides a containing type's smaller pack value.
+            while (packing > 1 && fields.Any(f => f.OffsetBytes % Math.Min(packing, f.Type.Alignment) != 0))
+                packing /= 2;
+        }
+        var natural = Math.Min(packing, fields.Select(f => f.Type.Alignment).DefaultIfEmpty(1).Max());
+        var alignment = natural < AlignmentBytes ? $" __declspec(align({AlignmentBytes}))" : "";
         var output = new StringBuilder($"#pragma pack(push, {packing})\nstruct{alignment} {Name} {{\n");
         var cursor = 0;
         var padding = 0;

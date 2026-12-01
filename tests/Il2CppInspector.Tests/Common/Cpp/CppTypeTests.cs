@@ -65,6 +65,16 @@ namespace Il2CppInspector.Tests.Common.Cpp
             bitLayout.AddField("next", unionTypes.GetType("uint32_t"), bitfield: 20);
             bitLayout.AddField("another", unionTypes.GetType("uint32_t"), bitfield: 20);
             Check(bitLayout["another"].Offset == 64, "Bitfields do not straddle an unpacked storage unit");
+            foreach (var (wcharSize, tailOffset, size) in new[] { (16, 10, 12), (32, 16, 20) })
+            {
+                var wideTypes = new CppTypeCollection(64, 8, 32, wcharSize);
+                wideTypes.AddFromDeclarationText("struct WideText\n{\nuint32_t prefix;\nwchar_t text[3];\nuint8_t tail;\n};");
+                var wide = wideTypes.GetComplexType("WideText");
+                Check(
+                    wide["tail"].OffsetBytes == tailOffset && wide.SizeBytes == size,
+                    $"{wcharSize}-bit wchar_t arrays preserve following field offsets and structure size"
+                );
+            }
             // Unity 6000.3: Class::FromTypeDefinition (0x1807C1520), Class::SetupFields (0x1808156A0),
             // Class::SetClassInitializationError (0x180817A20) and MetadataCache::Initialize (0x180819680).
             var unity6Headers = UnityHeaders.GetHeadersForVersion("6000.3.12f1");
@@ -97,8 +107,55 @@ namespace Il2CppInspector.Tests.Common.Cpp
         private static void VerifyCompilerLayouts(string clang)
         {
             var fixture = TestEnvironment.FixturePath("CppLayoutFixture.cpp");
-            foreach (var target in new[] { "aarch64-linux-gnu", "armv7-linux-gnueabihf", "i686-linux-gnu", "x86_64-pc-windows-msvc" })
+            var types = new CppTypeCollection(64);
+            var union = new CppRecordedLayoutType(
+                24,
+                node =>
+                {
+                    NativeLayoutAnalysisModel.Add(node, "wide", types.GetType("uint64_t").AsArray(3), 0);
+                    NativeLayoutAnalysisModel.Add(node, "small", types.GetType("uint32_t"), 0);
+                }
+            )
             {
+                Name = "RecordedUnion",
+                AlignmentBytes = 8,
+                ExplicitLayout = true,
+            };
+            var packed = new CppRecordedLayoutType(
+                36,
+                node =>
+                {
+                    NativeLayoutAnalysisModel.Add(node, "prefix", types.GetType("uint32_t").AsArray(3), 0);
+                    NativeLayoutAnalysisModel.Add(node, "data", union, 12);
+                }
+            )
+            {
+                Name = "PackedContainer",
+                AlignmentBytes = 4,
+            };
+            var directory = TestEnvironment.RepositoryPath("artifacts", "cpp-layout-tests");
+            Directory.CreateDirectory(directory);
+            var recordedFixture = Path.Combine(directory, "recorded.cpp");
+            foreach (
+                var (target, alignment) in new[]
+                {
+                    ("aarch64-linux-gnu", 8),
+                    ("armv7-linux-gnueabihf", 8),
+                    ("i686-linux-gnu", 4),
+                    ("x86_64-pc-windows-msvc", 8),
+                }
+            )
+            {
+                types.GetType("uint64_t").AlignmentBytes = alignment;
+                union.AlignmentBytes = alignment;
+                File.WriteAllText(
+                    recordedFixture,
+                    "#include <stdint.h>\n"
+                        + union
+                        + packed
+                        + $"static_assert(sizeof(RecordedUnion) == 24 && alignof(RecordedUnion) == {alignment});\n"
+                        + "static_assert(sizeof(PackedContainer) == 36 && __builtin_offsetof(PackedContainer, data) == 12);\n"
+                );
                 var (exitCode, _, errors) = TestEnvironment.RunProcess(
                     clang,
                     [
@@ -112,6 +169,11 @@ namespace Il2CppInspector.Tests.Common.Cpp
                     ]
                 );
                 Check(exitCode == 0, $"clang verifies actual Unity header and nested/tail layouts for {target}: {errors}");
+                var (recordedExitCode, _, recordedErrors) = TestEnvironment.RunProcess(
+                    clang,
+                    ["--target=" + target, "-std=c++17", "-ffreestanding", "-fms-extensions", "-fsyntax-only", recordedFixture]
+                );
+                Check(recordedExitCode == 0, $"clang preserves recorded union alignment inside a packed container for {target}: {recordedErrors}");
             }
         }
     }
