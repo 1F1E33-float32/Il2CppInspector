@@ -5,8 +5,8 @@ namespace Il2CppInspector.Tests.Plugin;
 // Every game plugin runs the same checks against its local sample directory.
 internal static class GameSampleTests
 {
-    // Decoded table sizes and runtime layouts measured on the shipped samples. A wrong key, record
-    // permutation or layout hook changes at least one value. A null baseline prints the measured values.
+    // Decoded table sizes and runtime layouts measured on the shipped samples. Field storage and
+    // constructed generic layouts are also checked below. A null baseline prints the measured values.
     // Multiple lines record independent snapshots for plugins supporting more than one game version.
     private static readonly Dictionary<string, (string Binary, string Baseline)> Samples = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -51,6 +51,10 @@ internal static class GameSampleTests
         ),
         ["HSR_CN_Windows_4.6.51"] = ("GameAssembly.dll", null),
         ["HSR_OS_Windows_4.6.0"] = ("GameAssembly.dll", null),
+        ["HYG_CN_Windows_1.0.0"] = (
+            "GameAssembly.dll",
+            "types=61782 methods=534040 fields=247048 params=486914 literals=78712 typeRefs=259373 methodSpecs=655417 usages=294041 attributes=0 Il2CppClass=0x138 Il2CppClass.static_fields=0x30 Il2CppClass.vtable_count=0x1A MethodInfo=0x40 MethodInfo.flags=0x32 Il2CppCodeRegistration=0x1 Il2CppMetadataRegistration=0x1"
+        ),
         ["LAD_CN_Android_6.0.0"] = (
             "libil2cpp.so",
             "types=45515 methods=314124 fields=179776 params=402106 literals=62223 typeRefs=125923 methodSpecs=112354 usages=225701 attributes=0 Il2CppClass=0x320 Il2CppClass.static_fields=0xB0 Il2CppClass.vtable_count=0x10E MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80"
@@ -145,6 +149,20 @@ internal static class GameSampleTests
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(expected => measuredValues.SetEquals(expected.Split(' ')));
         Check(matches, $"{gameId} decoded tables and runtime layouts match a recorded baseline: {measured}");
+        var invalidFields = new List<string>();
+        foreach (var type in app.DependencyOrderedCppTypes.OfType<CppComplexType>().Where(static t => t is not CppEnumType && t.Size > 0))
+        {
+            foreach (var field in type.Fields.Values.SelectMany(static fields => fields))
+            {
+                if (!IsCompleteValue(field.Type) || field.Offset < 0 || (long)field.Offset + field.Size > type.Size)
+                    invalidFields.Add($"{type.Name}.{field.Name}");
+            }
+            type.ReleaseTransientFields();
+        }
+        Check(
+            invalidFields.Count == 0,
+            $"{gameId} C++ value fields have complete types and fit their recorded layouts {string.Join(", ", invalidFields.Take(10))}".TrimEnd()
+        );
 
         if (output == null)
             return;
@@ -152,6 +170,17 @@ internal static class GameSampleTests
         new AssemblyShims(model).Write(dlls);
         VerifyAssemblyReferences(dlls);
     }
+
+    private static bool IsCompleteValue(CppType type) =>
+        type switch
+        {
+            CppAlias alias => IsCompleteValue(alias.ElementType),
+            CppConstType qualified => IsCompleteValue(qualified.ElementType),
+            CppVolatileType qualified => IsCompleteValue(qualified.ElementType),
+            CppArrayType array => IsCompleteValue(array.ElementType),
+            CppComplexType complex => complex.Size > 0,
+            _ => true,
+        };
 
     // Games without a runtime header override keep the stock declarations, so a member may be absent.
     private static string Layout(CppTypeCollection headers, string member)

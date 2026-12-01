@@ -57,6 +57,9 @@
     <Project Path="src/Plugins/HSR_CN_Windows_4.6.51/Il2CppInspector.Plugin.HSR_CN_Windows_4.6.51.csproj" />
     <Project Path="src/Plugins/HSR_OS_Windows_4.6.0/Il2CppInspector.Plugin.HSR_OS_Windows_4.6.0.csproj" />
   </Folder>
+  <Folder Name="/src/Plugins/HYG/">
+    <Project Path="src/Plugins/HYG_CN_Windows_1.0.0/Il2CppInspector.Plugin.HYG_CN_Windows_1.0.0.csproj" />
+  </Folder>
   <Folder Name="/src/Plugins/LAD/">
     <Project Path="src/Plugins/LAD_CN_Android_6.0.0/Il2CppInspector.Plugin.LAD_CN_Android_6.0.0.csproj" />
   </Folder>
