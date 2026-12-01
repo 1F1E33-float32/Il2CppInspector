@@ -35,6 +35,7 @@
 | `src/Common/Il2CppInspector.Common/Model` | 应用模型与原生布局分析。 |
 | `src/Common/Il2CppInspector.Common/Outputs` | DummyDll、C#、C++、JSON、脚本、PDB、DWARF 输出。 |
 | `src/Common/Il2CppInspector.Common/Plugins` | 插件契约：`GamePlugin`、`GameMetadataAdapter`、`GameNativeModel` 等。 |
+| `src/Common/Il2CppInspector.Managed` | 托管方法体恢复框架：Pipeline 调度、Frontends 指令转换、Intermediate 中间表示、Analysis 控制流与 SSA、Recovery 语义恢复、Emission CIL 生成。 |
 | `src/Plugins/<GameId>` | 单个游戏版本的插件。 |
 | `src/Plugins/Shared/<family>` | 多个游戏共用的插件源码，由各插件项目通过 `.props` 编入。 |
 | `tests/Il2CppInspector.Tests` | 集成测试控制台程序。 |
@@ -44,14 +45,15 @@
 
 模块之间的分层规则：
 
-- 游戏专属逻辑留在对应的插件项目；同一引擎分支多个游戏共用的逻辑下沉到 `src/Plugins/Shared/<family>/`，与游戏无关的通用能力下沉到 `src/Common/Il2CppInspector.Common`。
+- 游戏专属逻辑留在对应的插件项目；同一引擎分支多个游戏共用的逻辑下沉到 `src/Plugins/Shared/<family>/`，与游戏无关的通用加载、建模与导出能力下沉到 `src/Common/Il2CppInspector.Common`，托管方法体恢复放在 `src/Common/Il2CppInspector.Managed`。
 - Common 不引用任何游戏项目，也不硬编码某个游戏的地址、密钥、魔数或运行时布局。
+- Managed 单向引用 Common，复用现有二进制、元数据和反射模型；Common 不反向引用 Managed。Wasm 前端、`Analysis`（控制流、支配/后支配、精简块参数 SSA、单调数据流、不动点化简及 SSA 降级）、`Recovery`（运行时布局、托管类型格传播、栈帧局部变量隔离、初始化守卫与辅助函数重写、字段/数组/虚与接口分派/泛型上下文语义恢复）、`Emission`（SSA 降级后 CIL 指令生成与 ECMA-335 求值栈/异常区验证）及 `Pipeline`（前端选择、按方法恢复调度、进度/日志报告，以及通过 Common 的 `IMethodBodyRecoveryHost` / `IMethodBodyProvider` 契约接入与 `IDA`/`Ghidra`/`BinaryNinja`/`Debug` 互斥的 `RecoverIL` 输出目标）均已实现。分层职责见 `src/Common/Il2CppInspector.Managed/README.md`。
 
 ### 3.1 `src/CLI`
 
 - 只负责命令行解析、插件列表与终端阶段进度；加载、建模与输出调度调用 Common 的 `AnalysisRunner`。
 - 自动识别插件有歧义（多个插件同时匹配）时列出候选并要求显式传入 `--game <GameId>`；显式指定 `--game` 但无匹配或文件不匹配时直接报错退出。
-- 输出目录布局：`DummyDll/`；每个脚本目标一个 `Script_<target>/`（`il2cpp.py`、`il2cpp.json`，未选 Debug 时还有 `il2cpp.h`），头文件与 JSON 只生成一次，其余目标目录复制；Debug 在根目录写 `<binary>.pdb` 或嵌入 DWARF 的二进制。未选目标的流式导出插件仍在根目录写 `il2cpp.h` 与 `il2cpp.json`。
+- 输出目录布局：非 `RecoverIL` 模式写 `DummyDll/`，选中 `-t RecoverIL`（与 `IDA`、`Ghidra`、`BinaryNinja`、`Debug` 互斥）时写恢复 CIL 方法体的 `ManagedDll/`；每个脚本目标一个 `Script_<target>/`（`il2cpp.py`、`il2cpp.json`，未选 Debug 时还有 `il2cpp.h`），头文件与 JSON 只生成一次，其余目标目录复制；Debug 在根目录写 `<binary>.pdb` 或嵌入 DWARF 的二进制。未选目标的流式导出插件仍在根目录写 `il2cpp.h` 与 `il2cpp.json`。
 - `-t IDA` 在 `Script_IDA/` 中同时输出 GUI 版 `il2cpp.py` 和 idat 终端版 `il2cpp_t.py`。终端版依赖 tqdm，支持双行进度、按 q 保存退出，以及直接从脚本旁的 `.progress.json` 恢复顺序进度（不做身份或数据库标记校验）。
 - `--json-progress` 保留为命令行自动化输出：每行一个 progress/status JSON；`--list-games` 输出 GameId，与该选项同用时附带输入需求。GUI 不依赖这些命令行选项。
 
@@ -94,7 +96,7 @@
 
 ### 3.5 `src/GUI`
 
-- 布局为三列：640px 启动器（游戏选择、路径、输出目标）、280px 任务列表、剩余宽度的任务详情；其余选项放在 560px 可拖动的 Settings 浮层，Escape 关闭。
+- 布局为三列：640px 启动器（游戏选择、路径、输出目标：`IDA`、`Ghidra`、`BinaryNinja`、`Debug` 以及与前四项互斥的 `RecoverIL`）、280px 任务列表、剩余宽度的任务详情；其余选项放在 560px 可拖动的 Settings 浮层，Escape 关闭。
 - 保留深色渐变、Segoe UI 13px、28px 控件、四级游戏选择表及每列独立滚动；选择列展开为 140ms ease-out-quint，连续展开错开 35ms。动画在窗口帧时钟上运行，结束后落到精确宽度。
 - 任务和阶段条目用背景逐渐高亮显示进度，不另放细条；条目采用紧凑高度，保留阶段文本、百分比与耗时，未知总量显示扫光。背景动画使用窗口帧时钟，取消或失败保留实际完成比例。
 - 进度背景使用直接调色的不透明画刷；取消后所有阶段统一为黄色，包括已完成阶段。分栏使用独立占位的原生滚动条，列表行采用两侧 6px 留白与 6px 圆角，文字和选中高亮不得延伸到滚动条下方。
@@ -202,6 +204,10 @@ dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --cpp-
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --unity-headers
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --metadata-version
 dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --wasm
+dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --wasm-frontend
+dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-analysis
+dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-recovery
+dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-pipeline
 python -I tests/Il2CppInspector.Tests/Common/Outputs/ScriptResourcesTests.py
 # 验证 GUI/CLI 联合发布与插件布局
 dotnet publish Il2CppInspector.slnx -c Release -r win-x64 --self-contained false
