@@ -1,0 +1,8 @@
+<Project>
+  <Import Project="Morax.props" />
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)V1/*.cs" Link="Shared/Morax/V1/%(Filename)%(Extension)" />
+    <PackageReference Include="System.IO.Hashing" Version="9.0.7" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)EngineNames.txt" LogicalName="Il2CppInspector.Plugin.Morax.EngineNames.txt" />
+  </ItemGroup>
+</Project>

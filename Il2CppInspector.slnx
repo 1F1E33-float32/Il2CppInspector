@@ -28,6 +28,7 @@
   </Folder>
   <Folder Name="/src/Plugins/Shared/">
     <File Path="src/Plugins/Shared/Morax/Morax.props" />
+    <File Path="src/Plugins/Shared/Morax/MoraxV1.props" />
   </Folder>
   <Folder Name="/src/Plugins/Arknights/">
     <Project Path="src/Plugins/Arknights_CN_Windows_2.7.91/Il2CppInspector.Plugin.Arknights_CN_Windows_2.7.91.csproj" />

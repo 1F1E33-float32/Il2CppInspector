@@ -10,7 +10,7 @@ internal sealed partial class AbcMetadata
     {
         // GetFieldDefaultValue 0x1807D14B0 and GetParameterDefaultValue 0x1807D22B0.
         Metadata.FieldDefaultValues = Records(
-            _data,
+            Data,
             0x175B940,
             0x50BA,
             12,
@@ -23,7 +23,7 @@ internal sealed partial class AbcMetadata
                 }
         );
         Metadata.ParameterDefaultValues = Records(
-            _data,
+            Data,
             0xCEE784,
             0x1C3E,
             12,
@@ -36,14 +36,14 @@ internal sealed partial class AbcMetadata
                 }
         );
         // GetCustomAttributeTypeToken 0x1807F5EB0 and GetCustomAttributeDataReader 0x1807F6100.
-        var count = checked((int)Metadata.Images.Max(i => (uint)i.CustomAttributeStart + i.CustomAttributeCount));
-        CheckRange(_data, 8, checked((count + 1) * 8));
+        var count = checked((int)Metadata.Images.Max(static i => (uint)i.CustomAttributeStart + i.CustomAttributeCount));
+        CheckRange(Data, 8, checked((count + 1) * 8));
         var ranges = new byte[(count + 1) * 8];
         for (var i = 0; i <= count; i++)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(ranges.AsSpan(i * 8), unchecked(U32(_data, 8 + i * 8) - 0x6BFC7EF2));
-            var offset = U32(_data, 12 + i * 8) ^ 0x6B0B3E62;
-            if (offset > 0x16D8B4C - 0x1672AB0 || (i > 0 && offset < (U32(_data, 4 + i * 8) ^ 0x6B0B3E62)))
+            BinaryPrimitives.WriteUInt32LittleEndian(ranges.AsSpan(i * 8), unchecked(U32(Data, 8 + i * 8) - 0x6BFC7EF2));
+            var offset = U32(Data, 12 + i * 8) ^ 0x6B0B3E62;
+            if (offset > 0x16D8B4C - 0x1672AB0 || (i > 0 && offset < (U32(Data, 4 + i * 8) ^ 0x6B0B3E62)))
                 throw new InvalidDataException($"ABC attribute range {i} exceeds the attribute data section.");
             BinaryPrimitives.WriteUInt32LittleEndian(ranges.AsSpan(i * 8 + 4), offset);
         }
@@ -65,14 +65,14 @@ internal sealed partial class AbcMetadata
         Metadata.StringLiterals = new string[count];
         for (var i = 0; i < count; i++)
         {
-            var offset = unchecked(I32(_data, 0x16DE138 + i * 8) - 0x368B8FD5);
-            var length = unchecked(I32(_data, 0x16DE13C + i * 8) - 0x4E93B1A0);
+            var offset = unchecked(I32(Data, 0x16DE138 + i * 8) - 0x368B8FD5);
+            var length = unchecked(I32(Data, 0x16DE13C + i * 8) - 0x4E93B1A0);
             if (offset < 0 || length < 0 || offset > 0x57DEB4 - 0x49B9F0 || length > 0x57DEB4 - 0x49B9F0 - offset)
                 throw new InvalidDataException($"ABC string literal {i} exceeds its encrypted data section.");
             var key = unchecked(
                 0xB46E60EA571EC6F8UL * ((0x240336DF2D460D6EUL * (ulong)i + 0x388589644E3EC8DCUL) ^ 0x0D1B43DE74DF974EUL) + 0x4CE743955962AB10UL
             );
-            Metadata.StringLiterals[i] = DecodeBlocks(_data, checked(0x49B9F0 + offset), length, key, 0x2BDAD5153595DF43);
+            Metadata.StringLiterals[i] = DecodeBlocks(Data, checked(0x49B9F0 + offset), length, key, 0x2BDAD5153595DF43);
         }
     }
 

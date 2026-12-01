@@ -58,7 +58,7 @@ internal sealed partial class AbcMetadata
             ParameterCount = unchecked((byte)(d[30] + 0x61)),
             Token = 0x06000001u + (uint)i,
             MethodIndex = i,
-            InvokerIndex = U16(_data, 0x149B8A4 + i * 2) == ushort.MaxValue ? -1 : U16(_data, 0x149B8A4 + i * 2),
+            InvokerIndex = Index16(U16(Data, 0x149B8A4 + i * 2)),
         };
 
     // Class::SetupProperties (0x18078EF20) and SetupEvents (0x18078EBF0).
@@ -83,20 +83,11 @@ internal sealed partial class AbcMetadata
             Token = 0x14000001u + (uint)i,
         };
 
-    private static uint NormalizeUsage(uint value)
-    {
-        var kind = value >> 28;
-        var index = value & 0x0FFFFFFF;
-        if (value is 0 or 1)
-            return 0;
-        return kind is 3 or 6 ? kind << 29 | index << 1 : throw new InvalidDataException($"ABC vtable reference has unsupported kind {kind}.");
-    }
-
     private void ReadAssemblies()
     {
         // MetadataCache::Initialize, 0x18079E950; BuildIl2CppAssembly, 0x1807D2120.
         Metadata.Images = Records(
-            _data,
+            Data,
             0x4066E0,
             97,
             40,
@@ -116,13 +107,13 @@ internal sealed partial class AbcMetadata
                 }
         );
         Metadata.Assemblies = Records(
-            _data,
+            Data,
             0x1507D4C,
             97,
             60,
             (d, i) =>
             {
-                var image = _data.AsSpan(0x16D8B4C + i * 12, 12);
+                var image = Data.AsSpan(0x16D8B4C + i * 12, 12);
                 var name = new Il2CppAssemblyNameDefinition
                 {
                     NameIndex = Intern(U64(d, 12) ^ 0x28F2EE5C6ACCEF27),

@@ -1,22 +1,18 @@
 using Il2CppInspector.Next.Metadata;
-using Il2CppInspector.Plugins;
 using static Il2CppInspector.MoraxReader;
 
 namespace Il2CppInspector.Plugin.ABC;
 
 internal sealed partial class AbcMetadata
 {
-    private readonly List<AdditionalMetadataUsage> _additionalUsages = [];
-    public override IEnumerable<AdditionalMetadataUsage> AdditionalUsages => _additionalUsages;
-
     private void ReadUsages()
     {
-        // InitializeRuntimeMetadata 0x1807D0F10: four-bit kinds and a shared cache indexed by the low 24 bits.
+        // InitializeRuntimeMetadata 0x1807D0F10: four-bit kinds and a shared cache indexed by the low 28 bits.
         const int count = (0x49B9F0 - 0x436F48) / 4;
         var fieldRefs = 0;
         for (var i = 0; i < count; i++)
         {
-            var value = U32(_data, 0x436F48 + i * 4);
+            var value = U32(Data, 0x436F48 + i * 4);
             var kind = value >> 28;
             var index = (int)(value & 0x0FFFFFFF);
             var address = Image.ImageBase + 0x223C5B0 + (ulong)i * 8;
@@ -27,12 +23,12 @@ internal sealed partial class AbcMetadata
                     fieldRefs = Math.Max(fieldRefs, index + 1);
             }
             else if (kind is 7 or 8)
-                _additionalUsages.Add(new("moraxRuntimeCaches", -1, address, $"RuntimeCache_{i}", "void *"));
+                AdditionalUsageList.Add(new("moraxRuntimeCaches", -1, address, $"RuntimeCache_{i}", "void *"));
             else if (kind != 0)
                 throw new InvalidDataException($"ABC metadata usage {i} has unsupported kind {kind}.");
         }
         Metadata.FieldRefs = Records(
-            _data,
+            Data,
             0xCDC664,
             fieldRefs,
             8,

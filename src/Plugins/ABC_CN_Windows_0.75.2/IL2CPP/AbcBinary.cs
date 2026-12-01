@@ -2,31 +2,26 @@ using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using Il2CppInspector.Next;
 using Il2CppInspector.Next.BinaryMetadata;
-using Il2CppInspector.Next.Metadata;
-using Il2CppInspector.Reflection;
 using static Il2CppInspector.MoraxReader;
 
 namespace Il2CppInspector.Plugin.ABC;
 
 internal sealed partial class AbcMetadata
 {
-    private readonly ulong[] _genericClasses;
-    private readonly Dictionary<ulong, int> _genericInstances;
-
     private void ReadBinary(ulong[] instancePointers)
     {
         Binary.Metadata = Metadata;
         Image.Version = MetadataVersions.V290;
         // Initialize 0x1807D0BF0: stock pointer arrays, with no registration objects remaining.
         var pointers = Image.ReadMappedUWordArray(Image.ImageBase + 0x157CDB0, 116105);
-        Binary.TypeReferenceIndicesByAddress = pointers.Select((p, i) => (p, i)).ToDictionary(p => p.p, p => p.i);
+        Binary.TypeReferenceIndicesByAddress = pointers.Select(static (p, i) => (p, i)).ToDictionary(static p => p.p, static p => p.i);
         Binary.GenericInstances =
         [
             .. instancePointers.Select(p => new Il2CppGenericInst { TypeArgc = Image.ReadMappedUInt32(p), TypeArgv = Image.ReadMappedUInt64(p + 8) }),
         ];
         var classIndices = new Dictionary<ulong, int>();
-        for (var i = 0; i < _genericClasses.Length; i++)
-            classIndices.TryAdd(_genericClasses[i], i);
+        for (var i = 0; i < GenericClasses.Length; i++)
+            classIndices.TryAdd(GenericClasses[i], i);
         var types = new Il2CppType[pointers.Length];
         for (var i = 0; i < types.Length; i++)
         {
@@ -44,7 +39,6 @@ internal sealed partial class AbcMetadata
             };
         }
         Binary.TypeReferences = ImmutableCollectionsMarshal.AsImmutableArray(types);
-        ValidateMetadata(pointers);
         // GetGenericMethodFromIndex 0x1807D12A0: method instance, class instance, method definition.
         var specs = Image.ReadMappedBytes(Image.ImageBase + 0xA40610, 279786 * 12);
         Binary.MethodSpecs = Records(
@@ -60,11 +54,16 @@ internal sealed partial class AbcMetadata
                     MethodDefinitionIndex = I32(d, 8) ^ 0x62EAA8A1,
                 }
         );
+        ValidateMetadata(pointers);
         for (var i = 0; i < 0x7EE0; i++)
         {
-            var type = types[I32(_data, 0x4173C8 + i * 4)];
+            var typeIndex = I32(Data, 0x4173C8 + i * 4);
+            var group = I32(Data, 0x59C914 + i * 4);
+            if ((uint)typeIndex >= types.Length || (uint)group >= 10198)
+                throw new InvalidDataException($"ABC generic layout record {i} has an invalid type reference or layout group.");
+            var type = types[typeIndex];
             if (type.Type == Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST)
-                GenericLayoutGroups.TryAdd(checked((int)type.Data.Value), I32(_data, 0x59C914 + i * 4));
+                GenericLayoutGroups.TryAdd(checked((int)type.Data.Value), group);
         }
         var fieldOffsets = new uint[Metadata.Fields.Length];
         var sizes = new Il2CppTypeDefinitionSizes[Metadata.Types.Length];
@@ -84,7 +83,7 @@ internal sealed partial class AbcMetadata
         Binary.CustomAttributeGenerators = [];
         Binary.MethodInvokePointers = Image.ReadMappedUWordArray(Image.ImageBase + 0x125E5D0, 0x8B2A);
         var methods = Image.ReadMappedUWordArray(Image.ImageBase + 0x12A3F20, Metadata.Methods.Length);
-        var invokers = Metadata.Methods.Select(m => m.InvokerIndex).ToImmutableArray();
+        var invokers = Metadata.Methods.Select(static m => m.InvokerIndex).ToImmutableArray();
         // The fork uses one global method table. Share its normalized module across assembly names.
         var module = new Il2CppCodeGenModule { MethodPointerCount = (uint)methods.Length };
         Binary.ModuleMethodPointers.Add(module, methods);
@@ -98,78 +97,49 @@ internal sealed partial class AbcMetadata
         var table = Image.ReadMappedBytes(Image.ImageBase + 0xEE8260, 0x376370);
         for (var i = 0; i < table.Length; i += 16)
         {
-            var spec = Binary.MethodSpecs[I32(table, i)];
+            var specIndex = I32(table, i);
             var pointer = unchecked(U32(table, i + 4) - 0x77DFADDA);
             var invoker = unchecked(I32(table, i + 12) - 0x08E050BB);
-            if (pointer > 0x2E828 || invoker is < 0 or > 0x8B29)
-                throw new InvalidDataException($"ABC generic method table record {i / 16} has invalid pointer or invoker indices.");
+            if ((uint)specIndex >= Binary.MethodSpecs.Length || pointer > 0x2E828 || invoker is < 0 or > 0x8B29)
+                throw new InvalidDataException($"ABC generic method table record {i / 16} has invalid method, pointer or invoker indices.");
+            var spec = Binary.MethodSpecs[specIndex];
             Binary.GenericMethodPointers.TryAdd(spec, Image.ReadMappedUInt64(Image.ImageBase + 0xD74110 + pointer * 8UL));
             Binary.GenericMethodInvokerIndices.TryAdd(spec, invoker);
         }
         ReadUsages();
     }
 
-    internal override int DefinitionLayoutGroup(int definition) => I32(_data, 0x3E65A0 + definition * 4);
+    internal override int DefinitionLayoutGroup(int definition) => I32(Data, 0x3E65A0 + definition * 4);
 
     public override Il2CppTypeDefinitionSizes LayoutSizes(int group)
     {
         // Class setup 0x1807D03A0: u16 instance/static/thread sizes, u8 alignment and flags, u32 field start.
-        var o = checked(0x1654A08 + group * 12);
         if ((uint)group >= 10198)
             throw new InvalidDataException($"ABC layout group {group} exceeds the layout descriptor table.");
+        var o = 0x1654A08 + group * 12;
         return new()
         {
-            InstanceSize = U16(_data, o),
-            StaticFieldsSize = U16(_data, o + 2),
-            ThreadStaticFieldsSize = U16(_data, o + 4),
+            InstanceSize = U16(Data, o),
+            StaticFieldsSize = U16(Data, o + 2),
+            ThreadStaticFieldsSize = U16(Data, o + 4),
             NativeSize = Image.ReadMappedUInt16(Image.ImageBase + 0x14551C0 + (ulong)group * 2) is var n && n != ushort.MaxValue ? n : -1,
         };
     }
 
     internal override int LayoutAlignment(int group)
     {
-        var alignment = _data[checked(0x1654A08 + group * 12 + 6)];
+        if ((uint)group >= 10198)
+            throw new InvalidDataException($"ABC layout group {group} exceeds the layout descriptor table.");
+        var alignment = Data[0x1654A08 + group * 12 + 6];
         return alignment is 1 or 2 or 4 or 8 or 16
             ? alignment
             : throw new InvalidDataException($"ABC layout group {group} has invalid alignment {alignment}.");
     }
 
-    private uint RawFieldOffset(int group, int local) => U32(_data, checked(0x17981F8 + (I32(_data, 0x1654A10 + group * 12) + local) * 4));
-
-    public override uint LayoutFieldOffset(int group, int local)
+    private protected override uint RawFieldOffset(int group, int local)
     {
-        var raw = RawFieldOffset(group, local);
-        return (raw & 0x01000000) != 0 ? (raw & 0xFFFFFF) | 0x80000000 : raw & 0xFFFFFF;
-    }
-
-    public override int FieldStorageTag(Reflection.FieldInfo field)
-    {
-        var type = field.DeclaringType;
-        var definition = type.Definition.IsValid ? type.Definition : type.GetGenericTypeDefinition().Definition;
-        return (int)(RawFieldOffset(type.GameLayoutGroup ?? DefinitionLayoutGroup(type.Index), field.Index - (int)definition.FieldIndex) >> 24);
-    }
-
-    public override string StorageBase(uint tag) =>
-        tag switch
-        {
-            0 => "klass->static_fields",
-            1 => "thread static storage",
-            2 => "global static storage",
-            4 => "global static storage slot",
-            _ => "unknown",
-        };
-
-    public override Reflection.TypeInfo ResolveGenericType(TypeModel model, Il2CppType type)
-    {
-        var record = _genericClasses[checked((int)type.Data.Value)];
-        var definitionType = Image.ReadMappedUInt64(record);
-        if (definitionType == 0)
-            return null;
-        var definition = checked((int)Image.ReadMappedUInt64(definitionType));
-        var arguments = model.ResolveGenericArguments(Binary.GenericInstances[_genericInstances[Image.ReadMappedUInt64(record + 8)]]);
-        var result = model.TypesByDefinitionIndex[definition].MakeGenericType(arguments);
-        if (!result.IsEnum && GenericLayoutGroups.TryGetValue(checked((int)type.Data.Value), out var group))
-            result.SetGameLayoutGroup(group);
-        return result;
+        if ((uint)group >= 10198)
+            throw new InvalidDataException($"ABC layout group {group} exceeds the layout descriptor table.");
+        return U32(Data, checked(0x17981F8 + (I32(Data, 0x1654A10 + group * 12) + local) * 4));
     }
 }

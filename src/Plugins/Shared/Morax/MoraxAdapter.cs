@@ -1,6 +1,5 @@
 using System.Collections.Immutable;
 using Il2CppInspector.Next.BinaryMetadata;
-using Il2CppInspector.Next.Metadata;
 using Il2CppInspector.Plugins;
 
 namespace Il2CppInspector;
@@ -25,7 +24,7 @@ internal abstract class MoraxAdapter : GameMetadataAdapter
         if (image is not PEReader || image.Bits != 64 || image.Arch != "x64")
             throw new NotSupportedException($"{plugin.GameId} supports Windows x64 PE images only.");
         Image = image;
-        executableSections = image.GetSections().Where(s => s.IsExec).ToArray();
+        executableSections = image.GetSections().Where(static s => s.IsExec).ToArray();
     }
 
     /// <summary>Locates the registration block and returns the embedded header address.</summary>
