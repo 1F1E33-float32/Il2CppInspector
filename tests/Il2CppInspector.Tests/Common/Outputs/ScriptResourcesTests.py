@@ -616,6 +616,8 @@ class ScriptResourcesTests(unittest.TestCase):
                 typeinfo, clang, segment = Mock(), Mock(), Mock()
                 typeinfo.get_c_macros.return_value = "original"
                 typeinfo.idc_parse_decl.return_value = (0, b"type", b"fields")
+                typeinfo.idc_parse_types.return_value = 0
+                clang.parse_decls_with_parser.return_value = 0
                 segment.get_segment_ea_by_name.return_value = BADADDR
                 namespace = target_classes("IDA", header_path=header, ida_ida=ida, ida_typeinf=typeinfo, ida_srclang=clang,
                                            ida_segment=segment, IDACLANG_AVAILABLE=use_clang, FOLDERS_AVAILABLE=False,
@@ -630,6 +632,30 @@ class ScriptResourcesTests(unittest.TestCase):
                 typeinfo.apply_type.assert_called_once()
                 backend.on_finish()
                 self.assertEqual(ida.inf_set_genflags.call_args.args, (1,))
+
+    def test_ida_rejects_failed_header_import_before_applying_signatures(self):
+        for use_clang, errors in ((True, 3), (True, -1), (False, 2)):
+            with self.subTest(use_clang=use_clang, errors=errors):
+                ida = Mock(INFFL_AUTO=1, DEMNAM_GCC3=1, DEMNAM_NAME=2)
+                ida.inf_get_genflags.return_value = 3
+                typeinfo, clang = Mock(), Mock()
+                typeinfo.get_c_macros.return_value = "original"
+                typeinfo.idc_parse_types.return_value = errors
+                clang.parse_decls_with_parser.return_value = errors
+                namespace = target_classes("IDA", header_path="il2cpp.h", ida_ida=ida, ida_typeinf=typeinfo, ida_srclang=clang,
+                                           IDACLANG_AVAILABLE=use_clang, FOLDERS_AVAILABLE=False,
+                                           __file__=str(SCRIPTS / "fixture.py"))
+                status = Mock(spec=BASE["BaseStatusHandler"])
+                backend = namespace["IDADisassemblerInterface"](status)
+                context = BASE["ScriptContext"](backend, status)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    context.process()
+                self.assertIn("Failed to import type header", output.getvalue())
+                self.assertIn("il2cpp.h", output.getvalue())
+                typeinfo.apply_type.assert_not_called()
+                self.assertEqual(ida.inf_set_genflags.call_args.args, (3,))
+                if not use_clang:
+                    self.assertEqual(typeinfo.set_c_macros.call_args.args, ("original",))
 
     def test_binary_ninja_debug_uses_loaded_types_without_opening_header(self):
         view = Mock(address_size=8, endianness="little")

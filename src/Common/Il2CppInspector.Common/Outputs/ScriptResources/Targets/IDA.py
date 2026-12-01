@@ -106,8 +106,16 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
 
         if self.apply_structures and self.import_type_header and "%TYPE_HEADER_RELATIVE_PATH%":
             self._status.update_step("Processing Types", 1)
-            self.import_type_definitions()
+            try:
+                self.import_type_definitions()
+            except RuntimeError:
+                self.on_finish()
+                raise
             self._status.update_progress()
+
+        # IDA 9.5 defaults to Clang, whose per-declaration type conversion is slow on large type libraries.
+        if self.apply_structures:
+            ida_srclang.select_parser_by_name("legacy")
 
         # Skip make_function on Windows GameAssembly.dll files due to them predefining all functions through pdata which makes the method very slow
         self._skip_function_creation = (
@@ -139,14 +147,18 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
             ida_srclang.set_parser_argv(
                 "clang", "-target %IDACLANG_TARGET% -x c++ -fms-extensions -D_IDACLANG_=1"
             )  # -target required for 8.3+
-            ida_srclang.parse_decls_with_parser("clang", None, header_path, True)
+            errors = ida_srclang.parse_decls_with_parser("clang", None, header_path, True)
         else:
             original_macros = ida_typeinf.get_c_macros()
             ida_typeinf.set_c_macros(original_macros + ";_IDA_=1")
             try:
-                ida_typeinf.idc_parse_types(header_path, ida_typeinf.PT_FILE)
+                errors = ida_typeinf.idc_parse_types(header_path, ida_typeinf.PT_FILE)
             finally:
                 ida_typeinf.set_c_macros(original_macros)
+        if errors != 0:
+            message = f"Failed to import type header {header_path} (parser result {errors}). See IDA's parser diagnostics."
+            print(message)
+            raise RuntimeError(message)
 
     def on_finish(self):
         ida_ida.inf_set_genflags(self._cached_genflags)
