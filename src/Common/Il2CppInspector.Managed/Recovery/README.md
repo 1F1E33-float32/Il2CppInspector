@@ -20,8 +20,11 @@
 | `Passes/ClassHierarchyRecoverer.cs` | Recovers guarded class-hierarchy membership checks as `isinst`, validating header offsets, depth bounds and non-null control flow. |
 | `Passes/InterfaceDispatchRecoverer.cs` | Recognizes inline interface-offset table searches and their matching fallback, allowing merged dispatch pointers to recover as interface calls. |
 | `Passes/AggregateCopyRecoverer.cs` | Combines complete scalar transfer sequences between disjoint locals/parameters into typed aggregate copies. |
+| `Passes/AggregateCopyRecoverer.Storage.cs` | Uses the element or field layout to recover wide copies involving arrays and static fields. Reads and writes retain their original positions across branches. |
 | `Passes/MemoryAndCallRecoverer.cs` | Instance/inherited/nested-struct/static field chains, coalesced constant stores, packed aggregate copies and field projections, typed native-pointer accesses, arrays, tokens, direct/virtual/interface/delegate calls, `newobj` and delegate construction fusion. |
 | `Passes/MemoryAndCallRecoverer.Scalars.cs` | Narrow integer reads recovered through typed loads and explicit bit projection. |
+| `Passes/MemoryAndCallRecoverer.Spans.cs` | Reconstructs `Span<T>` and `ReadOnlySpan<T>` values from packed pointer-and-length joins while preserving effect ordering. |
+| `Passes/MemoryAndCallRecoverer.Virtual.cs` | Recovers constructed generic virtual calls resolved through vtable slots and runtime generic virtual method helpers. |
 | `Passes/NativeCallBoundaryRecoverer.cs` | Recovers direct InternalCall boundaries from metadata wrappers proven to forward the same native parameters and results, excluding the wrapper itself. |
 | `Passes/NativeControlFlowInliner.cs` | Expands bounded native CFGs with fresh SSA values, block identifiers and return continuations, including actual nonreturning exception paths. |
 | `Passes/UnsafeIntrinsicRecoverer.cs` | Recognizes `Unsafe.Add`/`Subtract` and `AddByteOffset`/`SubtractByteOffset` intrinsics as typed `IrPointerOffset` operations. |
@@ -39,7 +42,7 @@ Method RGCTX initialization is recognized from `MethodInfo::genericMethod`, its 
 
 Single-threaded Wasm compare-exchange helpers map to the matching `Interlocked.CompareExchange` overload for 32-bit integers, native pointers or references. Exact class tests that branch to an invalid-cast throw become `castclass` only for sealed reference types. Dead object-header reads can be removed when a dominating branch proves the same SSA object non-null; unrelated branches do not establish that fact. Exception helper classification follows constant Emscripten invoke slots and the exception factory's namespace/name arguments through wrappers.
 
-InternalCall caches are indexed from metadata-marked wrappers only after validating their literal method names, cache addresses, resolver/store paths, parameter forwarding and indirect signatures. Matching inlined callers regain a call to that method; the native wrapper itself remains unresolved to prevent a recursive self-call. No implementation is invented for the external runtime method.
+InternalCall caches are indexed from metadata-marked wrappers after validating their literal method names, cache addresses, resolver/store paths, parameter forwarding and indirect signatures. Matching inlined callers regain a call to that method. The pipeline emits the verified native wrapper as a runtime declaration with zero MethodDef RVA.
 
 Inline interface dispatch recovery checks the header-derived count/table offsets, record stride, interface comparison, zero-based loop, increment and termination, and the final vtable slot. It rejects extra effects or values escaping the search. A reference-array store check is elided only when the same array and value reach a subsequent typed array store without intervening effects or traps; the CLR store retains the type check.
 

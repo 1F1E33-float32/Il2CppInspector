@@ -6,6 +6,7 @@ internal sealed class WasmFixture
     internal List<(uint Type, byte[] Code, byte[] Locals)> Functions { get; } = [];
     internal List<(byte Type, bool Mutable)> Globals { get; } = [];
     internal List<uint> Imports { get; } = [];
+    internal List<(string Name, uint Index)> CustomExports { get; } = [];
     internal bool Memory { get; set; }
     internal List<(byte Type, uint Size)> Tables { get; } = [];
     internal uint[] Elements { get; set; } = [];
@@ -88,9 +89,11 @@ internal sealed class WasmFixture
                 U(w, (uint)Functions.Count);
                 for (var i = 0; i < Functions.Count; i++)
                 {
-                    Name(w, "f" + i);
+                    var fnIdx = (uint)(Imports.Count + i);
+                    var custom = CustomExports.FirstOrDefault(x => x.Index == fnIdx);
+                    Name(w, custom.Name ?? "f" + i);
                     w.Write((byte)0);
-                    U(w, (uint)(Imports.Count + i));
+                    U(w, fnIdx);
                 }
             }
         );

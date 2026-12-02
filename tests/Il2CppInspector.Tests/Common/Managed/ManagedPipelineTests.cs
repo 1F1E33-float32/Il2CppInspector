@@ -112,6 +112,31 @@ internal static class ManagedPipelineTests
             !CilBodyValidator.Validate(badEh, b7, null, out _),
             "CilBodyValidator rejects falling through an exception-region boundary without leave/throw"
         );
+
+        // 5. MemberRef implements both IMethod and IField in dnlib: ldtoken/ldftn must inspect IsMethod/IsField.
+        var rmhRef = new TypeRefUser(module, "System", "RuntimeMethodHandle", module.CorLibTypes.AssemblyRef);
+        var rmhSig = new ValueTypeSig(rmhRef);
+        var extMethodRef = new MemberRefUser(module, "GetTypeFromHandle", MethodSig.CreateStatic(module.CorLibTypes.Object, rmhSig), holder);
+        var extFieldRef = new MemberRefUser(module, "SharedField", new FieldSig(module.CorLibTypes.Int32), holder);
+        var takeMethodHandle = MakeMethod("TakeMethodHandle", module.CorLibTypes.Void, rmhSig);
+        var validMemberRefToken = new CilBody
+        {
+            Instructions = { OpCodes.Ldtoken.ToInstruction(extMethodRef), OpCodes.Call.ToInstruction(takeMethodHandle), OpCodes.Ret.ToInstruction() },
+        };
+        var wrongFieldMemberRefToken = new CilBody
+        {
+            Instructions = { OpCodes.Ldtoken.ToInstruction(extFieldRef), OpCodes.Call.ToInstruction(takeMethodHandle), OpCodes.Ret.ToInstruction() },
+        };
+        var invalidFieldLdftn = new CilBody
+        {
+            Instructions = { OpCodes.Ldftn.ToInstruction(extFieldRef), OpCodes.Pop.ToInstruction(), OpCodes.Ret.ToInstruction() },
+        };
+        Check(
+            CilBodyValidator.Validate(takeMethodHandle, validMemberRefToken, null, out _)
+                && !CilBodyValidator.Validate(takeMethodHandle, wrongFieldMemberRefToken, null, out _)
+                && !CilBodyValidator.Validate(takeMethodHandle, invalidFieldLdftn, null, out _),
+            "CilBodyValidator distinguishes method MemberRefs from field MemberRefs in ldtoken and ldftn"
+        );
     }
 
     private static void VerifyNumericAndControlFlowJitExecution()

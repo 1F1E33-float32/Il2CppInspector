@@ -96,7 +96,11 @@ internal static partial class StackFrameSegregator
 
             foreach (var write in spWrites)
             {
-                if (!ReferenceEquals(write, prologueWrite) && write.Value != spOld)
+                if (ReferenceEquals(write, prologueWrite) || write.Value == spOld)
+                    continue;
+                // Wasm epilogues can restore SP as frameBase + frameSize.
+                var restored = AddressAnalysis.DecomposePointer(write.Value, defUse);
+                if (restored.Base != spOld || restored.Index is not null || restored.Offset != 0)
                     return (body, []);
             }
         }
@@ -126,6 +130,18 @@ internal static partial class StackFrameSegregator
                     if (c.Base == spOld && c.Index is null && c.Offset < minNegative)
                         minNegative = c.Offset;
                 }
+                else if (inst is IrIndirectLoad or IrIndirectStore or IrInitValue)
+                {
+                    var ptr = inst switch
+                    {
+                        IrIndirectLoad ild => ild.AddressOperand,
+                        IrIndirectStore ist => ist.AddressOperand,
+                        _ => ((IrInitValue)inst).TargetAddress,
+                    };
+                    var c = AddressAnalysis.DecomposePointer(ptr, defUse);
+                    if (c.Base == spOld && c.Index is null && c.Offset < minNegative)
+                        minNegative = c.Offset;
+                }
             }
             if (minNegative >= 0 || minNegative < -0x100000)
                 return (body, []);
@@ -133,21 +149,31 @@ internal static partial class StackFrameSegregator
             stackOffsets[spOld.Id] = frameSize;
         }
 
+        var constants = ManagedTypePropagation.BuildConstantMap(normalizedBody);
         foreach (var inst in normalizedBody.Blocks.SelectMany(static b => b.Instructions))
         {
+            if (
+                inst is IrDirectCall { Arguments.Length: 3, Results: [var copyRes] } copyCall
+                && copyCall.Target.ManagedMethods.IsEmpty
+                && stackOffsets.TryGetValue(copyCall.Arguments[0].Id, out var copyDstOff)
+                && frontend.TryIdentifyHelper(copyCall.Target, layout.HelperHints, out var copyHelper)
+                && copyHelper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryZero
+            )
+            {
+                stackOffsets[copyRes.Id] = copyDstOff;
+                continue;
+            }
             foreach (var res in IrSemantics.GetResults(inst))
             {
                 var classified = AddressAnalysis.DecomposePointer(res, defUse);
-                if (classified.Base is not { } baseVal || !stackOffsets.TryGetValue(baseVal.Id, out _))
+                if (classified.Base is not { } baseVal || !stackOffsets.TryGetValue(baseVal.Id, out var baseOffset))
                     continue;
                 if (classified.Index is not null)
                     return (body, []);
-                var normalized = baseVal == spOld ? frameSize + classified.Offset : classified.Offset;
-                stackOffsets[res.Id] = normalized;
+                stackOffsets[res.Id] = baseOffset + classified.Offset;
             }
         }
 
-        var constants = ManagedTypePropagation.BuildConstantMap(normalizedBody);
         var hints = new List<TypedAccessHint>();
         var rawAccesses = new List<(int Offset, int Width, TypeInfo ValueHint)>();
         var memoryUses = new Dictionary<IrInstruction, ImmutableArray<StackMemoryAccess>>(ReferenceEqualityComparer.Instance);
@@ -220,24 +246,32 @@ internal static partial class StackFrameSegregator
                 if (!TryValidateAndCollectCallStackUses(inst, frontend, layout, valueTypes, constants, stackOffsets, frameSize, rawAccesses, hints))
                     return (body, []);
                 memoryHints.Add(inst, [.. hints.Skip(firstHint)]);
-                memoryUses.Add(
-                    inst,
-                    hints.Count == firstHint
-                    || inst is IrDirectCall { Target.ManagedMethods.Length: > 1 } sharedCall
-                        && ManagedTypePropagation.TryResolveDirectCallee(sharedCall, frontend, valueTypes.AsSpan()) is null
-                        ? [new(0, frameSize, true, true)]
-                        :
-                        [
-                            .. hints
-                                .Skip(firstHint)
-                                .Select(h => new StackMemoryAccess(
-                                    h.Offset,
-                                    h.Size,
-                                    inst is not (IrIndirectStore or IrInitValue),
-                                    inst is not IrIndirectLoad
-                                )),
-                        ]
-                );
+                if (TryGetBulkMemoryStackAccesses(inst, frontend, layout, constants, stackOffsets, out var bulkAccesses))
+                {
+                    if (!bulkAccesses.IsEmpty)
+                        memoryUses.Add(inst, bulkAccesses);
+                }
+                else
+                {
+                    memoryUses.Add(
+                        inst,
+                        hints.Count == firstHint
+                        || inst is IrDirectCall { Target.ManagedMethods.Length: > 1 } sharedCall
+                            && ManagedTypePropagation.TryResolveDirectCallee(sharedCall, frontend, valueTypes.AsSpan()) is null
+                            ? [new(0, frameSize, true, true)]
+                            :
+                            [
+                                .. hints
+                                    .Skip(firstHint)
+                                    .Select(h => new StackMemoryAccess(
+                                        h.Offset,
+                                        h.Size,
+                                        inst is not (IrIndirectStore or IrInitValue),
+                                        inst is not IrIndirectLoad
+                                    )),
+                            ]
+                    );
+                }
             }
 
             foreach (var termOp in IrSemantics.GetDirectTerminatorOperands(block.Terminator))
@@ -255,9 +289,22 @@ internal static partial class StackFrameSegregator
         if (hints.Count == 0 && rawAccesses.Count == 0 && spWrites.Length == 0)
             return (body, []);
 
-        CollectCopyHints(normalizedBody, defUse, memoryUses, valueTypes, frameSize, frontend, layout, hints);
+        CollectCopyHints(
+            normalizedBody,
+            defUse,
+            memoryUses,
+            memoryHints,
+            stackOffsets,
+            constants,
+            valueTypes,
+            frameSize,
+            frontend,
+            layout,
+            hints,
+            separateLifetimes
+        );
 
-        var promoted = PromoteFrameMemory(normalizedBody, memoryUses, layout, defUse, valueTypes);
+        var promoted = PromoteFrameMemory(normalizedBody, memoryUses, layout, defUse, valueTypes, separateLifetimes);
         if (!ReferenceEquals(promoted, normalizedBody))
         {
             // Forwarding exposes the original SSA value (and its managed type), so
@@ -267,9 +314,14 @@ internal static partial class StackFrameSegregator
 
         Dictionary<IrInstruction, ImmutableArray<ManagedLocalSlot>> lifetimeSlots = null;
         if (
-            !TryPartitionSlots(hints, rawAccesses, frameSize, layout, out var slots)
+            (
+                !TryPartitionSlots(hints, rawAccesses, frameSize, layout, out var slots)
+                || !CanRewriteAllFrameAccesses(normalizedBody, spGlobal, slots, stackOffsets, constants, frontend, layout, null)
+            )
             && (
-                !separateLifetimes || !TryPartitionLifetimes(normalizedBody, memoryUses, memoryHints, frameSize, layout, out slots, out lifetimeSlots)
+                !separateLifetimes
+                || !TryPartitionLifetimes(normalizedBody, memoryUses, memoryHints, frameSize, layout, out slots, out lifetimeSlots)
+                || !CanRewriteAllFrameAccesses(normalizedBody, spGlobal, slots, stackOffsets, constants, frontend, layout, lifetimeSlots)
             )
         )
             return (body, []);
@@ -692,6 +744,117 @@ internal static partial class StackFrameSegregator
             builder.Add(new(i, c.Offset, c.Size, c.Type, c.AddressTaken));
         }
         slots = builder.MoveToImmutable();
+        return true;
+    }
+
+    private static bool TryGetBulkMemoryStackAccesses(
+        IrInstruction inst,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        Dictionary<int, ulong> constants,
+        Dictionary<int, long> stackOffsets,
+        out ImmutableArray<StackMemoryAccess> accesses
+    )
+    {
+        accesses = [];
+        IrValue dst;
+        IrValue? src = null;
+        IrValue lenVal;
+        if (inst is IrStorage { Operation: IrStorageOperation.MemoryFill, Arguments: [var fDst, _, var fLen] })
+        {
+            dst = fDst;
+            lenVal = fLen;
+        }
+        else if (inst is IrStorage { Operation: IrStorageOperation.MemoryCopy, Arguments: [var cDst, var cSrc, var cLen] })
+        {
+            dst = cDst;
+            src = cSrc;
+            lenVal = cLen;
+        }
+        else if (
+            inst is IrDirectCall { Arguments: [var hDst, var hArg1, var hLen] } call
+            && call.Target.ManagedMethods.IsEmpty
+            && frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
+            && helper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryZero
+        )
+        {
+            dst = hDst;
+            if (helper.Kind == RuntimeHelperKind.MemoryCopy)
+                src = hArg1;
+            lenVal = hLen;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (!constants.TryGetValue(lenVal.Id, out var rawLen) || rawLen > int.MaxValue)
+            return false;
+        var length = (int)rawLen;
+        if (length == 0)
+            return true;
+
+        var builder = ImmutableArray.CreateBuilder<StackMemoryAccess>(2);
+        if (stackOffsets.TryGetValue(dst.Id, out var dstOff))
+            builder.Add(new((int)dstOff, length, false, true));
+        if (src is { } srcVal && stackOffsets.TryGetValue(srcVal.Id, out var srcOff))
+            builder.Add(new((int)srcOff, length, true, false));
+        accesses = builder.ToImmutable();
+        return true;
+    }
+
+    private static bool CanRewriteAllFrameAccesses(
+        IrMethodBody body,
+        uint spGlobal,
+        ImmutableArray<ManagedLocalSlot> slots,
+        Dictionary<int, long> stackOffsets,
+        Dictionary<int, ulong> constants,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        Dictionary<IrInstruction, ImmutableArray<ManagedLocalSlot>> lifetimeSlots
+    )
+    {
+        foreach (var inst in body.Blocks.SelectMany(static b => b.Instructions))
+        {
+            if (inst is IrGlobalWrite gw && gw.Index == spGlobal)
+                continue;
+            if (inst is IrNumeric num && stackOffsets.ContainsKey(num.Result.Id))
+                continue;
+
+            var activeSlots = lifetimeSlots is null ? slots : lifetimeSlots.GetValueOrDefault(inst, []);
+            if (inst is IrLoad ld && stackOffsets.TryGetValue(ld.Pointer.Id, out var lBase))
+            {
+                var off = (int)(lBase + ld.Access.Offset);
+                if (!activeSlots.Any(s => off >= s.FrameOffset && off + ld.Access.Width <= s.FrameOffset + s.ByteSize))
+                    return false;
+                continue;
+            }
+            if (inst is IrStore st && stackOffsets.TryGetValue(st.Pointer.Id, out var sBase))
+            {
+                var off = (int)(sBase + st.Access.Offset);
+                if (!activeSlots.Any(s => off >= s.FrameOffset && off + st.Access.Width <= s.FrameOffset + s.ByteSize))
+                    return false;
+                continue;
+            }
+
+            if (TryGetBulkMemoryStackAccesses(inst, frontend, layout, constants, stackOffsets, out var bulkAccesses))
+            {
+                foreach (var access in bulkAccesses)
+                {
+                    if (
+                        !TryFindSlotForPointer(activeSlots, access.Offset, out var bulkSlot)
+                        || access.Offset + access.Width > bulkSlot.FrameOffset + bulkSlot.ByteSize
+                    )
+                        return false;
+                }
+            }
+
+            foreach (var op in IrSemantics.GetOperands(inst))
+            {
+                if (stackOffsets.TryGetValue(op.Id, out var opOff) && !TryFindSlotForPointer(activeSlots, (int)opOff, out _))
+                    return false;
+            }
+        }
         return true;
     }
 

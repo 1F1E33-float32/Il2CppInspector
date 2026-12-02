@@ -61,7 +61,8 @@ public readonly record struct ManagedValueType(
 
     public static ManagedValueType FieldPointer(FieldInfo field) => new(ManagedValueKind.FieldPointer, Field: field);
 
-    public static ManagedValueType StaticFieldsPointer(TypeInfo ownerType) => new(ManagedValueKind.StaticFieldsPointer, ownerType);
+    public static ManagedValueType StaticFieldsPointer(TypeInfo ownerType, bool isThreadStatic = false) =>
+        new(ManagedValueKind.StaticFieldsPointer, ownerType, Flag: isThreadStatic);
 
     public static ManagedValueType RgctxPointer(TypeInfo contextType, MethodBase contextMethod = null) =>
         new(ManagedValueKind.RgctxPointer, contextType, Method: contextMethod);
@@ -124,8 +125,13 @@ public readonly record struct ManagedValueType(
         )
             return left;
 
-        if (left.Kind == ManagedValueKind.ClassPointer && right.Kind == ManagedValueKind.ClassPointer && ReferenceEquals(left.Type, right.Type))
-            return ClassPointer(left.Type, left.Flag && right.Flag);
+        if (left.Kind == ManagedValueKind.ClassPointer && right.Kind == ManagedValueKind.ClassPointer)
+        {
+            if (ReferenceEquals(left.Type, right.Type))
+                return ClassPointer(left.Type, left.Flag && right.Flag);
+            if (left.Type is { IsValueType: false, IsGenericParameter: false } && right.Type is { IsValueType: false, IsGenericParameter: false })
+                return ClassPointer(LeastCommonReferenceType(left.Type, right.Type, systemObjectType), isExact: false);
+        }
 
         return Conflict;
     }

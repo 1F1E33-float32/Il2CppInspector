@@ -96,15 +96,22 @@ public static class AddressAnalysis
                     if (baseExpr.Index is null)
                         return baseExpr with { Index = leftIdx, Scale = leftScale };
                 }
-                // Wasm has no multiply/shift for byte-array indexing. A caller's
-                // type evidence chooses the array base; scalar addition alone
-                // cannot distinguish a base pointer from an index.
+                // Wasm has no multiply/shift for byte-array indexing, and unrolled loops
+                // pre-add per-lane displacements to scaled or unscaled indices.
+                var left = DecomposeCore(leftVal, defUse, tryGetConstant, isUnscaledIndex, depth + 1);
+                var right = DecomposeCore(rightVal, defUse, tryGetConstant, isUnscaledIndex, depth + 1);
+                if (left.Index is null && right is { Base: null, Index: not null })
+                {
+                    return left with { Offset = unchecked(left.Offset + right.Offset), Index = right.Index, Scale = right.Scale };
+                }
+                if (right.Index is null && left is { Base: null, Index: not null })
+                {
+                    return right with { Offset = unchecked(right.Offset + left.Offset), Index = left.Index, Scale = left.Scale };
+                }
                 if (isUnscaledIndex is not null)
                 {
-                    var left = DecomposeCore(leftVal, defUse, tryGetConstant, isUnscaledIndex, depth + 1);
                     if (left is { Base: { } leftBase, Index: null } && isUnscaledIndex(leftBase, rightVal))
                         return left with { Index = rightVal, Scale = 1 };
-                    var right = DecomposeCore(rightVal, defUse, tryGetConstant, isUnscaledIndex, depth + 1);
                     if (right is { Base: { } rightBase, Index: null } && isUnscaledIndex(rightBase, leftVal))
                         return right with { Index = leftVal, Scale = 1 };
                 }
@@ -147,7 +154,7 @@ public static class AddressAnalysis
         {
             var mask = candidate.Type == IrType.Int32 ? 31UL : 63UL;
             var shift = (int)(shiftBits & mask);
-            if (shift is >= 0 and <= 4)
+            if (shift < 31)
             {
                 index = numeric.Inputs[0];
                 scale = 1 << shift;
@@ -156,15 +163,12 @@ public static class AddressAnalysis
         }
         else if (numeric.Operation == IrNumericOperation.Multiply)
         {
-            if (
-                ResolveConstant(numeric.Inputs[1], defUse, tryGetConstant) is { } mulRight
-                && IsSmallPositiveScale(mulRight, candidate.Type, out scale)
-            )
+            if (ResolveConstant(numeric.Inputs[1], defUse, tryGetConstant) is { } mulRight && IsPositiveScale(mulRight, candidate.Type, out scale))
             {
                 index = numeric.Inputs[0];
                 return true;
             }
-            if (ResolveConstant(numeric.Inputs[0], defUse, tryGetConstant) is { } mulLeft && IsSmallPositiveScale(mulLeft, candidate.Type, out scale))
+            if (ResolveConstant(numeric.Inputs[0], defUse, tryGetConstant) is { } mulLeft && IsPositiveScale(mulLeft, candidate.Type, out scale))
             {
                 index = numeric.Inputs[1];
                 return true;
@@ -173,10 +177,10 @@ public static class AddressAnalysis
         return false;
     }
 
-    private static bool IsSmallPositiveScale(ulong rawBits, IrType type, out int scale)
+    private static bool IsPositiveScale(ulong rawBits, IrType type, out int scale)
     {
         var signed = IrSemantics.SignExtendToInt64(rawBits, type);
-        if (signed is > 0 and <= 64)
+        if (signed is > 0 and <= int.MaxValue)
         {
             scale = (int)signed;
             return true;

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
+using Il2CppInspector.Managed.Analysis.DataFlow;
 using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Reflection;
@@ -13,6 +14,7 @@ public sealed partial class WasmFrontend : IManagedFrontend
     private readonly ConcurrentDictionary<(uint Index, RuntimeHelperLayoutHints Hints), RuntimeHelperInfo> _helperCache = new();
     private readonly ConcurrentDictionary<uint, IrMethodBody> _helperBodyCache = new();
     private readonly ConcurrentDictionary<uint, ulong> _readParametersMaskCache = new();
+    private uint? _memoryMoveTarget;
 
     /// <inheritdoc />
     public TypeModel TypeModel => _model;
@@ -71,6 +73,46 @@ public sealed partial class WasmFrontend : IManagedFrontend
             {
                 if (_functionsByAddress.TryGetValue(va, out var fnIndex))
                     _exportNamesByFunction.TryAdd(fnIndex, apiName);
+            }
+            // The core library declares the byte-copy contract even in stripped
+            // images. Only bind a wrapper forwarding its three arguments verbatim.
+            if (
+                _model.TypesByFullName.TryGetValue("System.Runtime.RuntimeImports", out var imports)
+                && imports.Assembly == _model.TypesByFullName["System.Object"].Assembly
+            )
+            {
+                foreach (var method in imports.DeclaredMethods)
+                {
+                    if (
+                        method.Name != "Memmove"
+                        || !method.IsStatic
+                        || method.ReturnType.FullName != "System.Void"
+                        || (method.MethodImplementationFlags & System.Reflection.MethodImplAttributes.InternalCall) == 0
+                        || method.DeclaredParameters
+                            is not [
+                                { ParameterType.FullName: "System.Byte*" },
+                                { ParameterType.FullName: "System.Byte*" },
+                                { ParameterType.FullName: "System.UInt32" },
+                            ]
+                        || method.VirtualAddress is not { Start: > 0 } va
+                        || !_functionsByAddress.TryGetValue(va.Start, out var index)
+                    )
+                        continue;
+                    if (
+                        TryGetCachedHelperBody(index)?.Blocks
+                            is [
+                                {
+                                    Parameters: [var dst, var src, var size, _],
+                                    Instructions: [IrDirectCall { Arguments: [var d, var s, var n], Target.ManagedMethods.IsEmpty: true } copy],
+                                    Terminator: IrReturn { Values.IsEmpty: true }
+                                },
+                            ]
+                        && d == dst
+                        && s == src
+                        && n == size
+                    )
+                        _memoryMoveTarget = (uint)copy.Target.Identity;
+                }
             }
         }
     }
@@ -288,6 +330,8 @@ public sealed partial class WasmFrontend : IManagedFrontend
         var target = Target(fnIndex);
         if (!target.ManagedMethods.IsEmpty)
             return new(RuntimeHelperKind.None, fnIndex, string.Empty);
+        if (fnIndex == _memoryMoveTarget)
+            return new(RuntimeHelperKind.MemoryMove, fnIndex, "memmove");
 
         // 1. Check imported function names (Emscripten trampolines, C++ EH, libc intrinsics).
         if (!string.IsNullOrEmpty(target.ImportName))
@@ -323,6 +367,8 @@ public sealed partial class WasmFrontend : IManagedFrontend
 
         if (IsMethodMetadataInitialization(body, hints))
             return new(RuntimeHelperKind.InitializeMethodMetadata, fnIndex, "il2cpp_codegen_initialize_method_rgctx");
+        if (IsGenericVirtualResolver(body, hints))
+            return new(RuntimeHelperKind.ResolveGenericVirtualMethod, fnIndex, "GenericMetadata::GetGenericVirtualMethod");
         if (IsRuntimeTypeObjectFactory(body, hints, depth))
             return new(RuntimeHelperKind.GetTypeObject, fnIndex, "il2cpp_type_get_object");
         if (IsObjectGetType(body, hints, depth))
@@ -409,21 +455,29 @@ public sealed partial class WasmFrontend : IManagedFrontend
                 return new(RuntimeHelperKind.GetInstanceFieldData, fnIndex, "il2cpp_codegen_get_instance_field_data");
 
             // GetTypeObject: (klass) -> call GetTypeObject(*(klass + byval_arg_offset))
+            // GetThreadStaticData: (klass) -> call ThreadStaticData::GetData(*(klass + thread_static_fields_offset))
             if (
                 sig.Parameters is [IrType.Int32]
                 && sig.Results is [IrType.Int32]
                 && entry.Instructions
                     is [
                         IrLoad { Access: { Width: 4, Offset: var loadOff }, Pointer: var lp, Result: var handleVal },
-                        IrDirectCall { Arguments: [var callArg], Results: [var callRes] },
+                        IrDirectCall { Arguments: [var callArg], Results: [var callRes] } innerCall,
                     ]
                 && lp == entry.Parameters[0]
                 && callArg == handleVal
                 && callRes == singleRet
-                && loadOff >= (uint)hints.ClassByvalArgOffset
+                && innerCall.Target.CodeAddress.HasValue
             )
             {
-                return new(RuntimeHelperKind.GetTypeObject, fnIndex, "il2cpp_type_get_object");
+                if (
+                    hints.ClassByvalArgOffset > 0
+                    && loadOff == (uint)hints.ClassByvalArgOffset
+                    && ClassifyHelper((uint)innerCall.Target.Identity, hints, depth + 1).Kind == RuntimeHelperKind.GetTypeObject
+                )
+                    return new(RuntimeHelperKind.GetTypeObject, fnIndex, "il2cpp_type_get_object");
+                if (hints.ClassThreadStaticFieldsOffset > 0 && loadOff == (uint)hints.ClassThreadStaticFieldsOffset)
+                    return new(RuntimeHelperKind.GetThreadStaticData, fnIndex, "il2cpp_codegen_get_thread_static_data");
             }
         }
 
@@ -439,8 +493,15 @@ public sealed partial class WasmFrontend : IManagedFrontend
             )
             {
                 var inner = ClassifyHelper((uint)calls[0].Target.Identity, hints, depth + 1);
-                if (inner.Kind == RuntimeHelperKind.ArrayNewFull && sig.Parameters is [IrType.Int32, IrType.Int32])
-                    return new(RuntimeHelperKind.SZArrayNew, fnIndex, "SZArrayNew");
+                if (
+                    inner.Kind == RuntimeHelperKind.ArrayNewFull
+                    && sig.Parameters is [IrType.Int32, IrType.Int32]
+                    && (
+                        calls[0].Arguments is not [_, _, var lowerBounds]
+                        || !entry.Instructions.OfType<IrConstant>().Any(c => c.Result == lowerBounds && c.Bits == 0)
+                    )
+                )
+                    return new(RuntimeHelperKind.None, fnIndex, string.Empty);
                 if (inner.Kind != RuntimeHelperKind.None)
                     return inner with { FunctionIdentity = fnIndex };
             }
@@ -568,6 +629,8 @@ public sealed partial class WasmFrontend : IManagedFrontend
             )
                 continue;
             var factory = UnwrapHelperInvoke(rawFactory, definitions);
+            if (IsProfileExceptionPath(body, definitions, factory, throwCall, hints))
+                return RuntimeHelperKind.RaiseProfileException;
             var kind = ClassifyExceptionFactory(factory.Target, hints, depth + 1, []);
             if (kind != RuntimeHelperKind.None)
                 return kind;
@@ -645,6 +708,176 @@ public sealed partial class WasmFrontend : IManagedFrontend
             var parameterIndex = body.Blocks[0].Parameters.IndexOf(value);
             return arguments.TryGetValue(parameterIndex, out var argument) ? argument : null;
         }
+    }
+
+    /// <inheritdoc />
+    public bool TryResolveExceptionFactory(
+        IrDirectCall call,
+        in RuntimeHelperLayoutHints hints,
+        Func<IrValue, ulong?> tryGetConstant,
+        Func<IrValue, ulong?> tryGetConstantLoadAddress,
+        out TypeInfo exceptionType,
+        out string message,
+        out bool hasMessage
+    )
+    {
+        exceptionType = null;
+        message = null;
+        hasMessage = false;
+        if (_model is null || !call.Target.CodeAddress.HasValue || !call.Target.ManagedMethods.IsEmpty || call.Results.Length != 1)
+            return false;
+
+        if (
+            call.Arguments is [var imageArg, var nsArg, var nameArg, var msgArg]
+            && tryGetConstantLoadAddress(imageArg) is { } directImageGlobal
+            && IsCorlibImageGlobal(directImageGlobal)
+            && tryGetConstant(nsArg) is { } directNs
+            && tryGetConstant(nameArg) is { } directName
+            && tryGetConstant(msgArg) is { } directMsg
+            && IsExceptionFromNameMsgTarget(call.Target, hints)
+        )
+        {
+            return TryBindExceptionConstruction(directNs, directName, directMsg, out exceptionType, out message, out hasMessage);
+        }
+
+        if (call.Arguments.Length > 2)
+            return false;
+
+        var wrapper = TryGetCachedHelperBody((uint)call.Target.Identity);
+        if (wrapper?.Blocks is not [{ Terminator: IrReturn { Values: [var returned] } } entry])
+            return false;
+
+        var definitions = new DefUseIndex(wrapper);
+        ulong? WrapperConstant(IrValue value)
+        {
+            if (definitions.GetDefinition(value).Instruction is IrConstant literal)
+                return literal.Bits;
+            var index = entry.Parameters.IndexOf(value);
+            return index >= 0 && index < call.Arguments.Length ? tryGetConstant(call.Arguments[index]) : null;
+        }
+
+        bool IsWrapperCorlibLoad(IrValue value, out IrLoad load)
+        {
+            load = definitions.GetDefinition(value).Instruction as IrLoad;
+            if (load is not { Access: { MemoryIndex: 0, Width: 4 } })
+                return false;
+            var address = AddressAnalysis.DecomposeMemoryAccess(load.Access, load.Pointer, definitions);
+            return address.IsConstant && address.Offset > 0 && IsCorlibImageGlobal((ulong)address.Offset);
+        }
+
+        if (definitions.GetDefinition(returned).Instruction is not IrDirectCall rawResultCall)
+            return false;
+        var resultCall = UnwrapHelperInvoke(rawResultCall, definitions);
+
+        if (
+            resultCall.Arguments is [var wImg, var wNs, var wName, var wMsg]
+            && IsWrapperCorlibLoad(wImg, out var corlibLoad)
+            && WrapperConstant(wNs) is { } wrappedNs
+            && WrapperConstant(wName) is { } wrappedName
+            && WrapperConstant(wMsg) is { } wrappedMsg
+            && entry.Instructions.All(i => i is IrConstant || ReferenceEquals(i, corlibLoad) || ReferenceEquals(i, rawResultCall))
+            && IsExceptionFromNameMsgTarget(resultCall.Target, hints)
+        )
+        {
+            return TryBindExceptionConstruction(wrappedNs, wrappedName, wrappedMsg, out exceptionType, out message, out hasMessage);
+        }
+
+        if (
+            resultCall.Arguments is [var klassVal]
+            && ClassifyHelper((uint)resultCall.Target.Identity, hints, 0).Kind == RuntimeHelperKind.ObjectNew
+            && definitions.GetDefinition(klassVal).Instruction is IrDirectCall rawLookup
+        )
+        {
+            var lookup = UnwrapHelperInvoke(rawLookup, definitions);
+            if (
+                IsClassLookupTarget(lookup.Target, 0)
+                && lookup.Arguments is [var lImg, var lNs, var lName]
+                && IsWrapperCorlibLoad(lImg, out var lCorlibLoad)
+                && WrapperConstant(lNs) is { } lookupNs
+                && WrapperConstant(lName) is { } lookupName
+                && entry.Instructions.All(i =>
+                    i is IrConstant
+                    || ReferenceEquals(i, lCorlibLoad)
+                    || ReferenceEquals(i, rawLookup)
+                    || ReferenceEquals(i, rawResultCall)
+                    || i is IrDirectCall { Arguments: [var initObj], Results.IsEmpty: true } && initObj == returned
+                )
+            )
+            {
+                return TryBindExceptionConstruction(lookupNs, lookupName, 0, out exceptionType, out message, out hasMessage);
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsExceptionFromNameMsgTarget(IrFunctionTarget target, in RuntimeHelperLayoutHints hints)
+    {
+        if (!target.CodeAddress.HasValue || !target.ManagedMethods.IsEmpty)
+            return false;
+        var body = TryGetCachedHelperBody((uint)target.Identity);
+        if (
+            body is null
+            || body.Signature.Parameters is not [IrType.Int32, IrType.Int32, IrType.Int32, IrType.Int32]
+            || body.Signature.Results is not [IrType.Int32]
+        )
+            return false;
+        var returns = body.Blocks.Select(static b => b.Terminator).OfType<IrReturn>().ToArray();
+        if (returns.Length == 0 || returns[0].Values is not [var result] || returns.Any(r => r.Values is not [var v] || v != result))
+            return false;
+        if (body.Blocks.Any(static b => b.Terminator is not (IrBranch or IrConditionalBranch or IrSwitch or IrReturn or IrTrap)))
+            return false;
+        var definitions = new DefUseIndex(body);
+        if (definitions.GetDefinition(result).Instruction is not IrDirectCall rawAlloc)
+            return false;
+        var alloc = UnwrapHelperInvoke(rawAlloc, definitions);
+        if (
+            alloc.Arguments is not [var klass]
+            || ClassifyHelper((uint)alloc.Target.Identity, hints, 0).Kind != RuntimeHelperKind.ObjectNew
+            || definitions.GetDefinition(klass).Instruction is not IrDirectCall rawLookup
+        )
+            return false;
+        var lookup = UnwrapHelperInvoke(rawLookup, definitions);
+        return IsClassLookupTarget(lookup.Target, 0) && lookup.Arguments.SequenceEqual(body.Blocks[0].Parameters[..3]);
+    }
+
+    private bool TryBindExceptionConstruction(
+        ulong namespaceAddress,
+        ulong nameAddress,
+        ulong messageAddress,
+        out TypeInfo exceptionType,
+        out string message,
+        out bool hasMessage
+    )
+    {
+        exceptionType = null;
+        message = null;
+        hasMessage = false;
+        if (
+            !TryReadRuntimeTypeName(namespaceAddress, out var ns)
+            || !TryReadRuntimeTypeName(nameAddress, out var name)
+            || !_model.TypesByFullName.TryGetValue(ns + "." + name, out var candidate)
+            || candidate.IsValueType
+            || candidate.IsInterface
+            || candidate.IsAbstract
+            || candidate.ContainsGenericParameters
+        )
+            return false;
+
+        var current = candidate;
+        while (current is not null && current.FullName != "System.Exception")
+            current = current.BaseType;
+        if (current is null)
+            return false;
+
+        if (messageAddress != 0)
+        {
+            if (!TryReadUtf8CString(messageAddress, out message))
+                return false;
+            hasMessage = true;
+        }
+        exceptionType = candidate;
+        return true;
     }
 
     private bool IsClassLookupTarget(IrFunctionTarget target, int depth)
@@ -880,10 +1113,12 @@ public sealed partial class WasmFrontend : IManagedFrontend
             "IsInst" or "IsInstClass" or "IsInstSealed" => RuntimeHelperKind.IsInst,
             "Castclass" or "CastclassClass" or "CastclassSealed" => RuntimeHelperKind.CastClass,
             "il2cpp_type_get_object" => RuntimeHelperKind.GetTypeObject,
+            "il2cpp_codegen_get_thread_static_data" => RuntimeHelperKind.GetThreadStaticData,
             "il2cpp_gc_wbarrier_set_field" or "il2cpp_codegen_write_barrier" => RuntimeHelperKind.GcWriteBarrier,
             "memcpy" or "emscripten_memcpy_big" or "emscripten_memcpy_js" => RuntimeHelperKind.MemoryCopy,
             "memset" or "il2cpp_codegen_memset" => RuntimeHelperKind.MemoryZero,
             "il2cpp_raise_exception" or "il2cpp_codegen_raise_exception" or "__cxa_throw" => RuntimeHelperKind.RaiseException,
+            "il2cpp_codegen_raise_profile_exception" => RuntimeHelperKind.RaiseProfileException,
             "il2cpp_codegen_raise_null_reference_exception" => RuntimeHelperKind.RaiseNullReferenceException,
             "il2cpp_codegen_raise_index_out_of_range_exception" => RuntimeHelperKind.RaiseIndexOutOfRangeException,
             "il2cpp_codegen_raise_invalid_cast_exception" => RuntimeHelperKind.RaiseInvalidCastException,

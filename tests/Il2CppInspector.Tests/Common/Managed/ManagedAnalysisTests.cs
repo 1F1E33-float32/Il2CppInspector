@@ -53,6 +53,42 @@ internal static partial class ManagedAnalysisTests
                 && CfgSimplifier.Simplify(bypass).Blocks.Any(static b => b.Terminator is IrTrap),
             "Dominated repeated conditions eliminate impossible exits while preserving side effects and rejecting bypass paths"
         );
+        var different = new IrValue(2, IrType.Int32);
+        var same = new IrValue(3, IrType.Int32);
+        var comparisonBody = body with
+        {
+            Signature = new([IrType.Int32, IrType.Int32], [IrType.Int32]),
+            Blocks =
+            [
+                new(
+                    0,
+                    [condition, stored],
+                    [new IrNumeric(1, IrNumericOperation.NotEqual, [condition, stored], different)],
+                    new IrConditionalBranch(2, different, new(1, []), new(2, []))
+                ),
+                new(
+                    1,
+                    [],
+                    [new IrNumeric(3, IrNumericOperation.Equal, [stored, condition], same), new IrGlobalWrite(3, 0, same)],
+                    new IrBranch(4, new(2, []))
+                ),
+                new(
+                    2,
+                    [],
+                    [new IrNumeric(5, IrNumericOperation.Equal, [stored, condition], new(4, IrType.Int32))],
+                    new IrReturn(6, [new(4, IrType.Int32)])
+                ),
+            ],
+            ValueCount = 5,
+        };
+        var simplified = MethodAnalysis.Simplify(comparisonBody);
+        var written = simplified.Body.Blocks.SelectMany(static b => b.Instructions).OfType<IrGlobalWrite>().Single();
+        Check(
+            simplified.Constants.TryGetConstant(written.Value) == 0
+                && ExecutionEquals(Evaluate(comparisonBody, [1, 1], initialGlobals: [42]), Evaluate(simplified.Body, [1, 1], initialGlobals: [42]))
+                && ExecutionEquals(Evaluate(comparisonBody, [1, 2], initialGlobals: [42]), Evaluate(simplified.Body, [1, 2], initialGlobals: [42])),
+            "Reversed equality folds on the proven edge and remains data-dependent after the branches rejoin"
+        );
     }
 
     private static void VerifySelectedAddressEffects()

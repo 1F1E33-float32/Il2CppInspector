@@ -1,12 +1,15 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
+using Il2CppInspector.Managed.Analysis.DataFlow;
+using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Frontends;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Managed.Recovery.Layout;
 using Il2CppInspector.Managed.Recovery.Passes;
 using Il2CppInspector.Managed.Recovery.Types;
 using Il2CppInspector.Reflection;
+using MethodImplAttributes = System.Reflection.MethodImplAttributes;
 
 namespace Il2CppInspector.Managed.Recovery;
 
@@ -94,12 +97,7 @@ public sealed class MethodRecovery
 
     private RecoveryResult RecoverOpenGenericMethod(MethodBase openMethod, CancellationToken cancellationToken)
     {
-        if (
-            (
-                openMethod.MethodImplementationFlags
-                & (System.Reflection.MethodImplAttributes.InternalCall | System.Reflection.MethodImplAttributes.Runtime)
-            ) != 0
-        )
+        if ((openMethod.MethodImplementationFlags & (MethodImplAttributes.InternalCall | MethodImplAttributes.Runtime)) != 0)
         {
             return new(RecoveryStatus.NoBody, null, []);
         }
@@ -265,14 +263,21 @@ public sealed class MethodRecovery
 
         try
         {
+            if (Frontend.IsRuntimeInternalCallWrapper(method, simplifiedBody))
+                return new(RecoveryStatus.NoBody, null, []);
             var working = MemoryAccessNormalizer.NormalizeAbiParameters(simplifiedBody, nativeSignature);
             working = UnsafeIntrinsicRecoverer.Rewrite(working, method, nativeSignature, Layout);
+            var beforeInitialRewrite = working;
             working = GuardAndHelperRewriter.Rewrite(working, method, Frontend, Layout, nativeSignature);
+            if (!ReferenceEquals(working, beforeInitialRewrite))
+                working = RecoveryFinalizer.SimplifyGraph(working);
             cancellationToken.ThrowIfCancellationRequested();
 
+            var preSegregatedBody = working;
             var initialTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
             var (segregated, localSlots) = StackFrameSegregator.Segregate(working, Frontend, Layout, initialTypes);
             working = segregated;
+            var retriedSeparateLifetimes = false;
             var nativeInliner = new NativeControlFlowInliner();
 
             while (true)
@@ -284,10 +289,16 @@ public sealed class MethodRecovery
                 if (!ReferenceEquals(working, before))
                     working = RecoveryFinalizer.SimplifyGraph(working);
                 var valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
-                var boundaries = _nativeCallBoundaries.Rewrite(working, valueTypes);
+                var boundaries = _nativeCallBoundaries.Rewrite(working, valueTypes, method);
                 if (!ReferenceEquals(boundaries, working))
                 {
                     working = boundaries;
+                    valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
+                }
+                var disjointOffsets = MemoryAccessNormalizer.NormalizeDisjointBitwiseOffsets(working);
+                if (!ReferenceEquals(disjointOffsets, working))
+                {
+                    working = RecoveryFinalizer.SimplifyGraph(disjointOffsets);
                     valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
                 }
                 var selectedAddresses = MemoryAccessNormalizer.SplitSelectedAddresses(working, valueTypes);
@@ -311,7 +322,7 @@ public sealed class MethodRecovery
                     if (!ReferenceEquals(working, previous))
                         valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
                 }
-                var copied = AggregateCopyRecoverer.Rewrite(working, Layout, valueTypes);
+                var copied = AggregateCopyRecoverer.Rewrite(working, Layout, valueTypes, nativeSignature);
                 if (!ReferenceEquals(copied, working))
                 {
                     working = copied;
@@ -323,7 +334,7 @@ public sealed class MethodRecovery
                     working = expanded;
                     continue;
                 }
-                var (recovered, memoryChanged) = MemoryAndCallRecoverer.Recover(working, Frontend, Layout, valueTypes);
+                var (recovered, memoryChanged) = MemoryAndCallRecoverer.Recover(working, Frontend, Layout, valueTypes, method);
                 working = recovered;
 
                 if (memoryChanged || !ReferenceEquals(working, before))
@@ -334,17 +345,68 @@ public sealed class MethodRecovery
                     // independent lifetimes of the same physical frame address.
                     if (localSlots.IsEmpty)
                         (working, localSlots) = StackFrameSegregator.Segregate(working, Frontend, Layout, valueTypes, separateLifetimes: true);
+                    else if (!retriedSeparateLifetimes && HasUnresolvedSlotAccess(working, valueTypes))
+                    {
+                        retriedSeparateLifetimes = true;
+                        var retrySegregated = preSegregatedBody;
+                        ImmutableArray<ManagedLocalSlot> retrySlots;
+                        IrMethodBody prior;
+                        do
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            prior = retrySegregated;
+                            var retryTypes = ManagedTypePropagation.Analyze(prior, method, Frontend, Layout, nativeSignature);
+                            (retrySegregated, retrySlots) = StackFrameSegregator.Segregate(
+                                prior,
+                                Frontend,
+                                Layout,
+                                retryTypes,
+                                separateLifetimes: true
+                            );
+                            // Spill forwarding and split copies can expose typed slot
+                            // accesses before segregation has allocated any CLR locals.
+                        } while (retrySlots.IsEmpty && !ReferenceEquals(prior, retrySegregated));
+                        if (!retrySlots.IsEmpty)
+                        {
+                            working = retrySegregated;
+                            localSlots = retrySlots;
+                            nativeInliner = new NativeControlFlowInliner();
+                            continue;
+                        }
+                    }
+                    if (ReferenceEquals(working, before))
+                        working = MemoryAndCallRecoverer.RecoverMergedSpans(working, valueTypes, Layout, method, ref localSlots);
+                    if (ReferenceEquals(working, before))
+                        working = GuardAndHelperRewriter.RecoverArrayElementTypeTest(working, Frontend, Layout, valueTypes);
+                    if (ReferenceEquals(working, before))
+                        working = GuardAndHelperRewriter.RefineCheckedReceivers(working, valueTypes);
                     if (ReferenceEquals(working, before))
                         working = NativeLeafInliner.Rewrite(working, Frontend, Layout, valueTypes);
                     if (ReferenceEquals(working, before))
                         working = nativeInliner.Rewrite(working, Frontend, Layout, valueTypes, ref localSlots);
                     if (ReferenceEquals(working, before))
-                        break;
+                    {
+                        // Eliminating unused metadata reads can expose guards and
+                        // dispatch blocks that previously contained extra loads.
+                        working = RecoveryFinalizer.SweepDeadRuntimePointerLoads(
+                            working,
+                            method,
+                            Frontend,
+                            Layout,
+                            nativeSignature,
+                            out var removedLoads
+                        );
+                        if (!removedLoads)
+                            break;
+                    }
                 }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return RecoveryFinalizer.Finalize(method, working, nativeSignature, localSlots, Frontend, Layout);
+            var result = RecoveryFinalizer.Finalize(method, working, nativeSignature, localSlots, Frontend, Layout);
+            if (result.Status == RecoveryStatus.Partial && _nativeCallBoundaries.IsDirectRuntimeDeclaration(method, simplifiedBody, nativeSignature))
+                return new(RecoveryStatus.NoBody, null, []);
+            return result;
         }
         catch (OperationCanceledException)
         {
@@ -358,6 +420,26 @@ public sealed class MethodRecovery
         {
             return new(RecoveryStatus.Failed, null, [new(startAddress, $"Managed recovery failed: {ex.Message}")]);
         }
+    }
+
+    private static bool HasUnresolvedSlotAccess(IrMethodBody body, ImmutableArray<ManagedValueType> valueTypes)
+    {
+        var defUse = new DefUseIndex(body);
+        foreach (var inst in body.Blocks.SelectMany(static b => b.Instructions))
+        {
+            IrValue ptr;
+            if (inst is IrLoad ld)
+                ptr = ld.Pointer;
+            else if (inst is IrStore st)
+                ptr = st.Pointer;
+            else
+                continue;
+            var expr = AddressAnalysis.DecomposePointer(ptr, defUse);
+            var root = expr.Base ?? ptr;
+            if ((uint)root.Id < (uint)valueTypes.Length && valueTypes[root.Id].Kind == ManagedValueKind.StackSlotAddress)
+                return true;
+        }
+        return false;
     }
 
     private Dictionary<MethodBase, ImmutableArray<MethodBase>> EnsureGenericInstantiationIndex()

@@ -18,6 +18,8 @@ internal static partial class ManagedRecoveryTests
         {
             VerifyTypeLatticeAlgebra(fixture);
             VerifyGuardStaticsStringsAndTokens(fixture);
+            VerifySharedClassInit(fixture);
+            VerifySharedMetadataInit(fixture);
             VerifyFieldsNestedStructsZeroStoresAndBarriers(fixture);
             VerifyAllocationDispatchAndDelegates(fixture);
             VerifyArraysBoxingCastsAndExceptions(fixture);
@@ -25,13 +27,18 @@ internal static partial class ManagedRecoveryTests
             VerifyStackSpillLiveness(fixture);
             VerifyStackLifetimes(fixture);
             VerifyAlignedStackOffsets(fixture);
+            VerifyArrayDimensions(fixture);
             VerifyAggregateCopies(fixture);
+            VerifyBulkStackCopyAndEscapeGuard(fixture);
+            VerifyPackedScalarsPaddingAndStructJoins(fixture);
             VerifyNativeLeafCalls(fixture);
             VerifyNativeControlFlow(fixture);
             VerifyDirectInternalCall();
             VerifyMethodCodePointers(fixture);
             VerifyDelegateThunks(fixture);
             VerifyClassHierarchyChecks(fixture);
+            VerifyDominatedUnboxAndReferenceJoinLoads(fixture);
+            VerifyThreadStaticDelegatesAndGuards(fixture);
             VerifyMetadataHelperAndNullGuards(fixture);
             VerifyInlineInterfaceDispatch(fixture);
             VerifySharedGenericsRgctxAndOutcomes(fixture);
@@ -51,6 +58,11 @@ internal static partial class ManagedRecoveryTests
         Check(
             joinedSubclasses == ManagedValueType.ObjectReference(baseWidget),
             "ManagedValueType lattice joins subclass and base class to nearest common class ancestor"
+        );
+        Check(
+            ManagedValueType.Join(ManagedValueType.ClassPointer(widget, true), ManagedValueType.ClassPointer(baseWidget, true), objType)
+                == ManagedValueType.ClassPointer(baseWidget, false),
+            "Joining derived and base runtime class pointers preserves their shared virtual slots without assuming an exact class"
         );
 
         var joinedInterface = ManagedValueType.Join(ManagedValueType.ObjectReference(widget), ManagedValueType.ObjectReference(icompute), objType);
@@ -140,9 +152,10 @@ internal static partial class ManagedRecoveryTests
         Check(
             result.Status == RecoveryStatus.Complete
                 && AllInstructions(result).OfType<IrManagedCall>().Single().Method == method
-                && fixture.Recovery.Recover(method).Status == RecoveryStatus.Partial
+                && fixture.Recovery.Recover(method).Status == RecoveryStatus.NoBody
+                && fixture.Recovery.RecoverTranslatedBody(method, invalid with { Function = native.Function }).Status == RecoveryStatus.Partial
                 && fixture.Recovery.RecoverTranslatedBody(method, invalid).Status == RecoveryStatus.Partial,
-            "Direct InternalCall forwarding restores a verified boundary, rejects changed native addresses and excludes its own wrapper"
+            "Direct InternalCall forwarding restores the runtime declaration and rejects a different native implementation at the same wrapper address"
         );
     }
 
@@ -201,8 +214,8 @@ internal static partial class ManagedRecoveryTests
         Check(
             recovered.Status == RecoveryStatus.Complete
                 && AllInstructions(recovered).OfType<IrManagedCall>().Single().Method == nativeMethod
-                && fixture.Recovery.Recover(nativeMethod).Status == RecoveryStatus.Partial,
-            "Verified internal-call cache restores the caller's managed boundary without generating a recursive native wrapper"
+                && fixture.Recovery.Recover(nativeMethod).Status == RecoveryStatus.NoBody,
+            "Verified internal-call cache restores the caller's managed call and preserves the runtime implementation of the declaration"
         );
         var mismatchedCache = caller with
         {
@@ -220,7 +233,20 @@ internal static partial class ManagedRecoveryTests
             ],
         };
         Check(
-            fixture.Recovery.RecoverTranslatedBody(fixture.Methods["Widget.CallResolvedGeneric"], mismatchedCache).Status == RecoveryStatus.Partial,
+            fixture.Recovery.RecoverTranslatedBody(fixture.Methods["Widget.CallResolvedGeneric"], mismatchedCache).Status == RecoveryStatus.Partial
+                && !fixture.Frontend.IsRuntimeInternalCallWrapper(
+                    nativeMethod,
+                    translated with
+                    {
+                        Blocks = translated.Blocks.SetItem(
+                            0,
+                            translated.Blocks[0] with
+                            {
+                                Instructions = translated.Blocks[0].Instructions.Add(new IrGlobalWrite(1, 0, translated.Blocks[0].Parameters[0])),
+                            }
+                        ),
+                    }
+                ),
             "Internal-call recovery rejects a resolver result stored into a different cache slot"
         );
     }
@@ -264,9 +290,190 @@ internal static partial class ManagedRecoveryTests
         );
     }
 
+    private static void VerifySharedClassInit(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var body = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var args = body.Blocks[0].Parameters;
+        var init = fixture.Frontend.Translate(5).Body.Function;
+        var next = body.ValueCount;
+        IrValue Value() => new(next++, IrType.Int32);
+        var usage = Value();
+        var klass = Value();
+        var firstFlag = Value();
+        var secondFlag = Value();
+        var forwarded = Value();
+        var result = Value();
+        var flagAccess = new IrMemoryAccess(0, (uint)fixture.Recovery.Layout.ClassCctorFinishedOffset, 2, 4, false);
+        var guards = body with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    args,
+                    [new IrConstant(1, usage, UsageTypeWidget), new IrLoad(2, new(0, 0, 2, 4, false), usage, klass)],
+                    new IrConditionalBranch(3, args[0], new(1, []), new(2, []))
+                ),
+                new(
+                    1,
+                    [],
+                    [new IrLoad(4, flagAccess, klass, firstFlag)],
+                    new IrConditionalBranch(5, firstFlag, new(4, [args[0]]), new(3, [args[0]]))
+                ),
+                new(
+                    2,
+                    [],
+                    [new IrLoad(6, flagAccess, klass, secondFlag)],
+                    new IrConditionalBranch(7, secondFlag, new(4, [args[1]]), new(3, [args[1]]))
+                ),
+                new(3, [forwarded], [new IrDirectCall(8, init, new([IrType.Int32], []), [klass], [], false)], new IrBranch(9, new(4, [forwarded]))),
+                new(4, [result], [], new IrReturn(10, [result])),
+            ],
+        };
+        var recovered = fixture.Recovery.RecoverTranslatedBody(method, guards);
+        Check(
+            recovered.Status == RecoveryStatus.Complete && AllInstructions(recovered).OfType<IrRuntimeClassInit>().Any(),
+            "Shared static constructor guards preserve initialization and forward each caller's argument"
+        );
+        var mismatch = guards with { Blocks = guards.Blocks.SetItem(3, guards.Blocks[3] with { Terminator = new IrBranch(9, new(4, [args[0]])) }) };
+        Check(
+            fixture.Recovery.RecoverTranslatedBody(method, mismatch).Status == RecoveryStatus.Partial,
+            "A slow path returning a different value from its fast path cannot be folded as a class initialization guard"
+        );
+    }
+
+    private static void VerifySharedMetadataInit(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var body = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var args = body.Blocks[0].Parameters;
+        var init = fixture.Frontend.Translate(3).Body.Function;
+        var next = body.ValueCount;
+        IrValue V() => new(next++, IrType.Int32);
+        var flagA = V();
+        var flagB = V();
+        var typeA = V();
+        var typeB = V();
+        var testedA = V();
+        var testedB = V();
+        var flag = V();
+        var usage = V();
+        var one = V();
+        var selected = V();
+        var klass = V();
+        var obj = V();
+        var result = V();
+        var word = new IrMemoryAccess(0, 0, 2, 4, false);
+        var flagByte = new IrMemoryAccess(0, 0, 0, 1, false);
+        IrMethodBody Build(bool mismatchedFlag) =>
+            body with
+            {
+                ValueCount = next,
+                Blocks =
+                [
+                    new(
+                        0,
+                        args,
+                        [
+                            new IrConstant(1, flagA, BssInitFlagA),
+                            new IrConstant(2, flagB, BssInitFlagA + 1),
+                            new IrConstant(3, typeA, UsageTypeWidget),
+                            new IrConstant(4, typeB, UsageTypeException),
+                        ],
+                        new IrConditionalBranch(5, args[0], new(1, []), new(2, []))
+                    ),
+                    new(
+                        1,
+                        [],
+                        [new IrLoad(6, flagByte, flagA, testedA)],
+                        new IrConditionalBranch(7, testedA, new(4, [typeA]), new(3, [mismatchedFlag ? flagB : flagA, typeA]))
+                    ),
+                    new(
+                        2,
+                        [],
+                        [new IrLoad(8, flagByte, flagB, testedB)],
+                        new IrConditionalBranch(9, testedB, new(4, [typeB]), new(3, [flagB, typeB]))
+                    ),
+                    new(
+                        3,
+                        [flag, usage],
+                        [
+                            new IrDirectCall(10, init, new([IrType.Int32], []), [usage], [], false),
+                            new IrConstant(11, one, 1),
+                            new IrStore(12, flagByte, flag, one),
+                        ],
+                        new IrBranch(13, new(4, [usage]))
+                    ),
+                    new(
+                        4,
+                        [selected],
+                        [
+                            new IrLoad(14, word, selected, klass),
+                            new IrDirectCall(
+                                15,
+                                fixture.Frontend.Translate(6).Body.Function,
+                                new([IrType.Int32], [IrType.Int32]),
+                                [klass],
+                                [obj],
+                                false
+                            ),
+                            new IrNumeric(16, IrNumericOperation.EqualZero, [obj], result),
+                        ],
+                        new IrReturn(17, [result])
+                    ),
+                ],
+            };
+        var recovered = fixture.Recovery.RecoverTranslatedBody(method, Build(false));
+        Check(
+            recovered.Status == RecoveryStatus.Complete
+                && AllInstructions(recovered)
+                    .OfType<IrNewObject>()
+                    .Select(static i => i.ObjectType.FullName)
+                    .Order()
+                    .SequenceEqual(["Demo.Widget", "System.Exception"])
+                && fixture.Recovery.RecoverTranslatedBody(method, Build(true)).Status == RecoveryStatus.Partial,
+            "Shared metadata initialization binds each class and requires the tested flag to match the stored flag"
+        );
+        RecoveryResult MaskedFlag(ulong bits)
+        {
+            var sample = Build(false);
+            var guard = sample.Blocks[1];
+            var mask = V();
+            var masked = V();
+            var branch = (IrConditionalBranch)guard.Terminator;
+            return fixture.Recovery.RecoverTranslatedBody(
+                method,
+                sample with
+                {
+                    ValueCount = next,
+                    Blocks = sample.Blocks.SetItem(
+                        1,
+                        guard with
+                        {
+                            Instructions =
+                            [
+                                .. guard.Instructions,
+                                new IrConstant(6, mask, bits),
+                                new IrNumeric(6, IrNumericOperation.And, [testedA, mask], masked),
+                            ],
+                            Terminator = branch with { Condition = masked },
+                        }
+                    ),
+                }
+            );
+        }
+        Check(
+            MaskedFlag(1).Status == RecoveryStatus.Complete && MaskedFlag(2).Status == RecoveryStatus.Partial,
+            "The mask of an initialization guard must select the bit set by the verified metadata helper path"
+        );
+    }
+
     private static void VerifyFieldsNestedStructsZeroStoresAndBarriers(RecoveryFixture fixture)
     {
-        var result = fixture.Recovery.Recover(fixture.Methods["Widget.MutateFieldsAndBarriers"]);
+        var method = fixture.Methods["Widget.MutateFieldsAndBarriers"];
+        var result = fixture.Recovery.Recover(method);
         Check(
             result.Status == RecoveryStatus.Complete && result.Diagnostics.IsEmpty,
             "Inherited fields, nested struct subfield chains, coalesced zero stores and GC write barriers recover completely"
@@ -275,6 +482,46 @@ internal static partial class ManagedRecoveryTests
         var insts = AllInstructions(result);
         var fieldStores = insts.OfType<IrFieldStore>().ToArray();
         var fieldLoads = insts.OfType<IrFieldLoad>().ToArray();
+
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var args = native.Blocks[0].Parameters;
+        var zero = new IrValue(native.ValueCount, IrType.Int64);
+        var zeroWord = new IrValue(native.ValueCount + 1, IrType.Int32);
+        var countOffset = (uint)method.DeclaringType.DeclaredFields.Single(static f => f.Name == "Count").Offset;
+        var labelOffset = (uint)method.DeclaringType.DeclaredFields.Single(static f => f.Name == "Label").Offset;
+        RecoveryResult Clear(uint lastOffset) =>
+            fixture.Recovery.RecoverTranslatedBody(
+                method,
+                native with
+                {
+                    ValueCount = native.ValueCount + 2,
+                    Blocks =
+                    [
+                        new(
+                            0,
+                            args,
+                            [
+                                new IrConstant(1, zero, 0),
+                                new IrConstant(2, zeroWord, 0),
+                                new IrStore(3, new(0, countOffset + 1, 0, 4, false), args[0], zeroWord),
+                                new IrStore(4, new(0, lastOffset, 0, 8, false), args[0], zero),
+                            ],
+                            new IrReturn(5, [zeroWord])
+                        ),
+                    ],
+                }
+            );
+        var completeClear = Clear(countOffset);
+        Check(
+            completeClear.Status == RecoveryStatus.Complete
+                && AllInstructions(completeClear)
+                    .OfType<IrFieldStore>()
+                    .Select(static s => s.FieldChain[^1].Name)
+                    .Order()
+                    .SequenceEqual(["Count", "Label"])
+                && Clear(labelOffset + 1).Status == RecoveryStatus.Partial,
+            "Overlapping zero stores can clear a complete scalar and reference, while a partial reference remains unresolved"
+        );
 
         Check(
             fieldStores.Any(static s => s.FieldChain is [{ Name: "Count" }])
@@ -769,6 +1016,148 @@ internal static partial class ManagedRecoveryTests
                     .Any(static c => c.DispatchKind == IrManagedCallKind.Interface && c.Method.Name == "Compute")
                 && fixture.Recovery.RecoverTranslatedBody(method, wrongOffset).Status == RecoveryStatus.Partial,
             "Inline interface search recovers callvirt only when the table search and vtable slot agree with the runtime layout"
+        );
+
+        var carried = Value();
+        var carriedCall = (IrIndirectCall)body.Blocks[6].Instructions[2];
+        IrMethodBody WithCarriedArgument(IrValue slowArgument) =>
+            body with
+            {
+                ValueCount = next,
+                Blocks = body
+                    .Blocks.SetItem(4, body.Blocks[4] with { Terminator = new IrBranch(25, new(6, [fast, zero])) })
+                    .SetItem(5, body.Blocks[5] with { Terminator = new IrBranch(27, new(6, [slow, slowArgument])) })
+                    .SetItem(
+                        6,
+                        body.Blocks[6] with
+                        {
+                            Parameters = [merged, carried],
+                            Instructions = body.Blocks[6]
+                                .Instructions.SetItem(2, carriedCall with { Arguments = [parameters[1], carried, methodInfo] }),
+                        }
+                    ),
+            };
+        var carriedDispatch = fixture.Recovery.RecoverTranslatedBody(method, WithCarriedArgument(zero));
+        Check(
+            carriedDispatch.Status == RecoveryStatus.Complete
+                && AllInstructions(carriedDispatch).OfType<IrManagedCall>().Any(static c => c.DispatchKind == IrManagedCallKind.Interface)
+                && fixture.Recovery.RecoverTranslatedBody(method, WithCarriedArgument(one)).Status == RecoveryStatus.Partial,
+            "Shared interface dispatch preserves additional join operands and rejects a different argument on the fallback path"
+        );
+
+        // Receiver produced by a branchless hierarchy check (`IrSelect` -> initially Scalar/Conflict) recovers via fixed-point type refresh.
+        var hFields = fixture.Recovery.Layout.ClassHierarchyLayout;
+        var wUsage = Value();
+        var wTarget = Value();
+        var wTargetDepth = Value();
+        var objKlass = Value();
+        var objDepth = Value();
+        var depthOk = Value();
+        var hPtr = Value();
+        var hShift = Value();
+        var hScaled = Value();
+        var hSum = Value();
+        var hStride = Value();
+        var hRec = Value();
+        var hFound = Value();
+        var hEq = Value();
+        var selRecv = Value();
+        var recvParam = Value();
+        var chainedDispatch = body with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(10, parameters, [new IrConstant(40, zero, 0)], new IrConditionalBranch(41, parameters[0], new(11, []), new(0, [parameters[1]]))),
+                new(
+                    11,
+                    [],
+                    [
+                        new IrConstant(42, wUsage, UsageTypeWidget),
+                        new IrLoad(43, new(0, 0, 2, 4, false), wUsage, wTarget),
+                        new IrLoad(44, new(0, (uint)hFields.Depth, 0, 1, false), wTarget, wTargetDepth),
+                        new IrLoad(45, new(0, 0, 2, 4, false), parameters[0], objKlass),
+                        new IrLoad(46, new(0, (uint)hFields.Depth, 0, 1, false), objKlass, objDepth),
+                        new IrNumeric(47, IrNumericOperation.LessOrEqualUnsigned, [wTargetDepth, objDepth], depthOk),
+                    ],
+                    new IrConditionalBranch(48, depthOk, new(12, []), new(0, [zero]))
+                ),
+                new(
+                    12,
+                    [],
+                    [
+                        new IrLoad(49, new(0, (uint)hFields.Hierarchy, 2, 4, false), objKlass, hPtr),
+                        new IrConstant(50, hShift, 2),
+                        new IrNumeric(51, IrNumericOperation.ShiftLeft, [wTargetDepth, hShift], hScaled),
+                        new IrNumeric(52, IrNumericOperation.Add, [hPtr, hScaled], hSum),
+                        new IrConstant(53, hStride, 4),
+                        new IrNumeric(54, IrNumericOperation.Subtract, [hSum, hStride], hRec),
+                        new IrLoad(55, new(0, 0, 2, 4, false), hRec, hFound),
+                        new IrNumeric(56, IrNumericOperation.Equal, [hFound, wTarget], hEq),
+                        new IrSelect(57, hEq, parameters[0], zero, selRecv),
+                    ],
+                    new IrBranch(58, new(0, [selRecv]))
+                ),
+                body.Blocks[0] with
+                {
+                    Parameters = [recvParam],
+                    Instructions =
+                    [
+                        new IrConstant(1, usage, UsageTypeICompute),
+                        new IrLoad(2, new(0, 0, 2, 4, false), usage, iface),
+                        new IrConstant(4, one, 1),
+                        new IrConstant(5, stride, (ulong)fields.EntrySize),
+                        new IrConstant(6, vtableStride, (ulong)fields.VTableEntry),
+                        new IrConstant(7, vtableOffset, (ulong)fields.VTable),
+                        new IrLoad(8, new(0, 0, 2, 4, false), recvParam, klass),
+                        new IrLoad(9, new(0, (uint)fields.Count, 1, 2, false), klass, count),
+                    ],
+                },
+                body.Blocks[1],
+                body.Blocks[2],
+                body.Blocks[3],
+                body.Blocks[4],
+                body.Blocks[5] with
+                {
+                    Instructions =
+                    [
+                        new IrDirectCall(
+                            26,
+                            helper,
+                            new([IrType.Int32, IrType.Int32, IrType.Int32], [IrType.Int32]),
+                            [recvParam, iface, zero],
+                            [slow],
+                            false
+                        ),
+                    ],
+                },
+                body.Blocks[6] with
+                {
+                    Instructions =
+                    [
+                        new IrLoad(28, new(0, 4, 2, 4, false), merged, methodInfo),
+                        new IrLoad(29, new(0, 0, 2, 4, false), merged, slot),
+                        new IrIndirectCall(
+                            30,
+                            0,
+                            slot,
+                            new([IrType.Int32, IrType.Int32, IrType.Int32], [IrType.Int32]),
+                            [recvParam, zero, methodInfo],
+                            [result],
+                            false
+                        ),
+                    ],
+                },
+            ],
+        };
+        var recoveredChained = fixture.Recovery.RecoverTranslatedBody(method, chainedDispatch);
+        Check(
+            recoveredChained.Status == RecoveryStatus.Complete
+                && AllInstructions(recoveredChained).OfType<IrTypeCheck>().Single().TargetType.FullName == "Demo.Widget"
+                && AllInstructions(recoveredChained)
+                    .OfType<IrManagedCall>()
+                    .Any(static c => c.DispatchKind == IrManagedCallKind.Interface && c.Method.Name == "Compute"),
+            "Fixed-point hierarchy and interface dispatch recovery resolves callvirt when the receiver originates from a joined branchless cast"
         );
     }
 

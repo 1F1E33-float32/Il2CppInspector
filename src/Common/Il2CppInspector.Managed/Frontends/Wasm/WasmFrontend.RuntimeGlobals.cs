@@ -13,6 +13,10 @@ public sealed partial class WasmFrontend
     private ImmutableDictionary<ulong, TypeInfo> _runtimeTypeGlobals;
     private readonly Lock _runtimeGlobalsLock = new();
     private ImmutableHashSet<ulong> _classLookupFunctions = [];
+    private ImmutableHashSet<ulong> _corlibImageGlobals = [];
+
+    /// <inheritdoc />
+    public bool IsCorlibImageGlobal(ulong address) => _corlibImageGlobals.Contains(address);
 
     /// <inheritdoc />
     public ImmutableDictionary<ulong, TypeInfo> FindRuntimeTypeGlobals(ImmutableDictionary<string, int> classOffsets, int corlibOffset)
@@ -61,6 +65,7 @@ public sealed partial class WasmFrontend
 
         var result = ImmutableDictionary.CreateBuilder<ulong, TypeInfo>();
         var lookupFunctions = ImmutableHashSet.CreateBuilder<ulong>();
+        var corlibGlobals = ImmutableHashSet.CreateBuilder<ulong>();
         var conflicting = new HashSet<ulong>();
         for (var index = 0u; index < _image.Functions.Count; index++)
         {
@@ -136,6 +141,7 @@ public sealed partial class WasmFrontend
                 if (!anchors.All(n => group.TryGetValue(baseAddress + (uint)classOffsets["System." + n], out var t) && t.FullName == "System." + n))
                     continue;
                 lookupFunctions.Add(lookup);
+                corlibGlobals.Add(baseAddress + (ulong)corlibOffset);
                 foreach (var (address, type) in group)
                 {
                     if (result.TryGetValue(address, out var previous) && previous != type)
@@ -147,7 +153,28 @@ public sealed partial class WasmFrontend
         foreach (var address in conflicting)
             result.Remove(address);
         _classLookupFunctions = lookupFunctions.ToImmutable();
+        _corlibImageGlobals = corlibGlobals.ToImmutable();
         return result.ToImmutable();
+    }
+
+    private bool TryReadUtf8CString(ulong address, out string value)
+    {
+        value = null;
+        if (!_image.TryMapVATR(address, out var offset))
+            return false;
+        var bytes = _imageBuffer.AsSpan((int)offset, Math.Min(1024, _imageBuffer.Count - (int)offset));
+        var length = bytes.IndexOf((byte)0);
+        if (length < 0)
+            return false;
+        try
+        {
+            value = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes[..length]);
+            return true;
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
     }
 
     private bool TryReadRuntimeTypeName(ulong address, out string value)

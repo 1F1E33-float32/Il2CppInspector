@@ -10,7 +10,7 @@ namespace Il2CppInspector.Managed.Recovery.Passes;
 internal sealed class NativeControlFlowInliner
 {
     private readonly HashSet<(ulong Target, ulong Site)> _expanded = [];
-    private int _instructionBudget = 512;
+    private int _instructionBudget = 2048;
 
     public IrMethodBody Rewrite(
         IrMethodBody body,

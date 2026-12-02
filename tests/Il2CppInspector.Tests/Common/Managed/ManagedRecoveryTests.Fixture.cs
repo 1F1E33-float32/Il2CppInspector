@@ -44,11 +44,16 @@ internal static partial class ManagedRecoveryTests
     private const uint UsageMethodWidgetEval = 0x14024;
     private const uint UsageMethodGenericInt = 0x14028;
     private const uint UsageMethodGenericObj = 0x1402C;
+    private const uint UsageTypeInnerPair = 0x14030;
 
     private const uint BssInitFlagA = 0x18100;
     private const uint BssUnindexedIntClass = 0x18200;
 
-    internal static RecoveryFixture BuildFixture(bool internalCallFixture = false, bool directInternalCall = false)
+    internal static RecoveryFixture BuildFixture(
+        bool internalCallFixture = false,
+        bool directInternalCall = false,
+        bool noreturnAcceptFieldToken = false
+    )
     {
         // Runtime layout hints for Unity 2021.3 (metadata 29.0) 32-bit:
         // ObjectHeader = 8, ArrayMaxLength = 12, ArrayHeader = 16,
@@ -69,6 +74,7 @@ internal static partial class ManagedRecoveryTests
 
         var class1Base = merged["_1"].OffsetBytes;
         var staticFieldsOff = (uint)merged["static_fields"].OffsetBytes;
+        var threadStaticFieldsOff = (uint)(class1Base + class1["thread_static_fields_offset"].OffsetBytes);
         var cctorFinishedOff = (uint)(class1Base + (class1["cctor_finished_or_no_cctor"] ?? class1["cctor_finished"]).OffsetBytes);
         var instanceSizeOff = (uint)(class1Base + class1["instance_size"].OffsetBytes);
         var elementSizeOff = (uint)(class1Base + class1["element_size"].OffsetBytes);
@@ -81,13 +87,15 @@ internal static partial class ManagedRecoveryTests
             methodCount,
             typeCount,
             staticFieldsOff,
+            threadStaticFieldsOff,
             cctorFinishedOff,
             instanceSizeOff,
             elementSizeOff,
             vtableOff,
             methodRgctxOff,
             internalCallFixture,
-            directInternalCall
+            directInternalCall,
+            noreturnAcceptFieldToken
         );
 
         var binaryStream = new MemoryStream(wasmBytes);
@@ -220,7 +228,7 @@ internal static partial class ManagedRecoveryTests
                 false,
                 -1,
                 [],
-                [new("invoke_impl", 35), new("method", 35), new("method_code", 35)],
+                [new("method_ptr", 35), new("invoke_impl", 35), new("m_target", 43), new("method", 35), new("method_code", 35)],
                 []
             ),
             new("System", "MulticastDelegate", 17, 16, TypeAttributes.Public | TypeAttributes.Abstract, false, false, -1, [], [], []),
@@ -262,7 +270,7 @@ internal static partial class ManagedRecoveryTests
                 false,
                 -1,
                 [],
-                [],
+                [new("Tag", 34)],
                 [
                     new("IntCallback..ctor", ".ctor", 0, [("object", 1), ("method", 12)], PublicCtor),
                     new("IntCallback.Invoke", "Invoke", 5, [("x", 5)], PublicVirtualNewSlot, Slot: 0),
@@ -294,7 +302,7 @@ internal static partial class ManagedRecoveryTests
                 false,
                 -1,
                 [21],
-                [new("Count", 31), new("Label", 32), new("Coords", 33), new("SharedTotal", 30), new("SharedTag", 34)],
+                [new("Count", 31), new("Label", 32), new("Coords", 33), new("SharedTotal", 30), new("SharedTag", 34), new("ThreadTotal", 30)],
                 [
                     new("Widget..ctor", ".ctor", 0, [("count", 5)], PublicCtor),
                     new("Widget.Eval", "Eval", 5, [("x", 5)], PublicVirtualOverride, Slot: 0),
@@ -341,6 +349,46 @@ internal static partial class ManagedRecoveryTests
                 ]
             ),
             new("System", "Byte", 36, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
+            new("System", "Int16", 37, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
+            new(
+                "Demo",
+                "PaddedRecord",
+                38,
+                2,
+                TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                true,
+                false,
+                -1,
+                [],
+                [new("Flag", 40), new("Value", 31)],
+                []
+            ),
+            new(
+                "Demo",
+                "ExplicitRecord",
+                39,
+                2,
+                TypeAttributes.Public | TypeAttributes.ExplicitLayout | TypeAttributes.Sealed,
+                true,
+                false,
+                -1,
+                [],
+                [new("Flag", 40)],
+                []
+            ),
+            new(
+                "Demo",
+                "PackedQuad",
+                41,
+                2,
+                TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                true,
+                false,
+                -1,
+                [],
+                [new("Low", 40), new("Mid", 40), new("High", 42)],
+                []
+            ),
         };
 
         // Compute exact method indices and rebuild VTableMethodDefs for BaseWidget and Widget.
@@ -706,13 +754,15 @@ internal static partial class ManagedRecoveryTests
         int methodCount,
         int typeCount,
         uint staticFieldsOff,
+        uint threadStaticFieldsOff,
         uint cctorFinishedOff,
         uint instanceSizeOff,
         uint elementSizeOff,
         uint vtableOff,
         uint methodRgctxOff,
         bool internalCallFixture,
-        bool directInternalCall
+        bool directInternalCall,
+        bool noreturnAcceptFieldToken
     )
     {
         var data = new byte[0x6000]; // Mapped at DataBase (0x10000..0x15FFF)
@@ -844,6 +894,13 @@ internal static partial class ManagedRecoveryTests
             new(Il2CppTypeEnum.IL2CPP_TYPE_STRING, 10, Attrs: 0x0016), // 34 public static string
             new(Il2CppTypeEnum.IL2CPP_TYPE_I, 13, ValueType: true, Attrs: 0x0001), // 35 private IntPtr
             new(Il2CppTypeEnum.IL2CPP_TYPE_U1, 27, ValueType: true), // 36 Byte
+            new(Il2CppTypeEnum.IL2CPP_TYPE_I2, 28, ValueType: true), // 37 Int16
+            new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 29, ValueType: true), // 38 PaddedRecord
+            new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 30, ValueType: true), // 39 ExplicitRecord
+            new(Il2CppTypeEnum.IL2CPP_TYPE_U1, 27, ValueType: true, Attrs: 0x0006), // 40 public byte
+            new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 31, ValueType: true), // 41 PackedQuad
+            new(Il2CppTypeEnum.IL2CPP_TYPE_I2, 28, ValueType: true, Attrs: 0x0006), // 42 public short
+            new(Il2CppTypeEnum.IL2CPP_TYPE_OBJECT, 1, Attrs: 0x0001), // 43 private object
         };
 
         for (var i = 0; i < typeEntries.Length; i++)
@@ -883,25 +940,72 @@ internal static partial class ManagedRecoveryTests
         Words(0x10910, 8, 12);
         Words(0x10920, 8, 16);
         Words(0x10930, 8);
-        Words(0x10940, 12, 16, 20, 0, 4);
-        Words(0x10960, 12, 20, 32); // Il2CppDelegate invocation fields.
+        Words(0x10940, 12, 16, 20, 0, 4, uint.MaxValue);
+        Words(0x10960, 8, 12, 16, 20, 32); // Il2CppDelegate invocation fields.
+        Words(0x10980, 8, 12);
+        Words(0x10990, 8);
+        Words(0x109A0, 8, 9, 10);
+        Words(0x109B0, 0); // IntCallback.Tag is the first static field.
         U32(0x10800 + 14 * 4, 0x10900);
         U32(0x10800 + 15 * 4, 0x10900);
         U32(0x10800 + 16 * 4, 0x10900);
         U32(0x10800 + 17 * 4, 0x10960);
         U32(0x10800 + 20 * 4, 0x10910);
         U32(0x10800 + 21 * 4, 0x10920);
+        U32(0x10800 + 23 * 4, 0x109B0);
         U32(0x10800 + 24 * 4, 0x10930);
         U32(0x10800 + 25 * 4, 0x10940);
+        U32(0x10800 + 29 * 4, 0x10980);
+        U32(0x10800 + 30 * 4, 0x10990);
+        U32(0x10800 + 31 * 4, 0x109A0);
 
         // TypeDefinitionSizes (typeCount pointers at 0x10A00; 16-byte structs at 0x10B00):
-        uint[] instanceSizes = [8, 8, 8, 8, 9, 9, 12, 16, 12, 16, 16, 16, 16, 12, 12, 12, 12, 36, 36, 16, 16, 20, 8, 36, 12, 28, 8, 9];
+        uint[] instanceSizes =
+        [
+            8,
+            8,
+            8,
+            8,
+            9,
+            9,
+            12,
+            16,
+            12,
+            16,
+            16,
+            16,
+            16,
+            12,
+            12,
+            12,
+            12,
+            36,
+            36,
+            16,
+            16,
+            20,
+            8,
+            36,
+            12,
+            28,
+            8,
+            9,
+            10,
+            16,
+            16,
+            12,
+        ];
         for (var i = 0; i < typeCount; i++)
         {
             var szVa = 0x10B00u + (uint)(i * 16);
             U32(0x10A00u + (uint)(i * 4), szVa);
             var instSz = i < instanceSizes.Length ? instanceSizes[i] : 8u;
-            var staticSz = i == 25 ? 8u : 0u;
+            var staticSz = i switch
+            {
+                23 => 4u,
+                25 => 8u,
+                _ => 0u,
+            };
             Words(szVa, instSz, instSz > 8 ? instSz - 8 : 4u, staticSz, 0);
         }
 
@@ -977,6 +1081,7 @@ internal static partial class ManagedRecoveryTests
         // Kinds: 1 = TypeInfo, 2 = Il2CppType, 3 = MethodDef, 4 = FieldInfo, 5 = StringLiteral, 6 = MethodRef
         U32(UsageStringHello, UsageToken(5, 0));
         U32(UsageTypeWidget, UsageToken(1, 24));
+        U32(UsageTypeInnerPair, UsageToken(1, 19));
         U32(UsageTypeIntArray, UsageToken(1, 26));
         U32(UsageTypeInt32, UsageToken(1, 5));
         U32(UsageTypeICompute, UsageToken(1, 21));
@@ -991,6 +1096,7 @@ internal static partial class ManagedRecoveryTests
         return AssembleWasmModule(
             data,
             staticFieldsOff,
+            threadStaticFieldsOff,
             cctorFinishedOff,
             instanceSizeOff,
             elementSizeOff,
@@ -999,7 +1105,8 @@ internal static partial class ManagedRecoveryTests
             StrNullRefEx,
             StrInvalidCastEx,
             internalCallFixture,
-            directInternalCall
+            directInternalCall,
+            noreturnAcceptFieldToken
         );
     }
 }

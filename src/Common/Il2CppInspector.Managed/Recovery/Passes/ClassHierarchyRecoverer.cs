@@ -6,6 +6,7 @@ using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Managed.Recovery.Layout;
 using Il2CppInspector.Managed.Recovery.Types;
+using TypeInfo = Il2CppInspector.Reflection.TypeInfo;
 
 namespace Il2CppInspector.Managed.Recovery.Passes;
 
@@ -19,16 +20,249 @@ internal static class ClassHierarchyRecoverer
         var cfg = new ControlFlowGraph(body);
         var dominators = DominatorTree.Compute(cfg);
         var defs = new DefUseIndex(body);
+        var constants = ManagedTypePropagation.BuildConstantMap(body);
         foreach (var block in body.Blocks)
         {
-            if (
-                block.Terminator is not IrConditionalBranch matched
-                || defs.GetDefinition(matched.Condition).Instruction
-                    is not IrNumeric { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual, Inputs: [var left, var right] } equality
-            )
-                continue;
+            if (block.Terminator is IrConditionalBranch matched)
+            {
+                if (
+                    defs.GetDefinition(matched.Condition).Instruction
+                        is not IrNumeric
+                        {
+                            Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual,
+                            Inputs: [var left, var right]
+                        } equality
+                    || !TryMatchHierarchyLookup(
+                        block,
+                        equality,
+                        left,
+                        right,
+                        out var targetType,
+                        out var loaded,
+                        out var record,
+                        out var hierarchy,
+                        out var targetDepth,
+                        out var actualDepth,
+                        out var klass,
+                        out var instance,
+                        out var guard,
+                        out var bounds,
+                        out var comparison,
+                        out var sufficient,
+                        out var tooShallow
+                    )
+                    || defs.GetUses(equality.Result) is not [{ Kind: ValueUseKind.TerminatorCondition, BlockId: var matchId }]
+                    || matchId != block.Id
+                )
+                    continue;
+
+                var different = equality.Operation == IrNumericOperation.Equal ? matched.WhenFalse : matched.WhenTrue;
+                tooShallow = FollowConstantBranch(tooShallow);
+                different = FollowConstantBranch(different);
+                if (
+                    tooShallow.Target != different.Target
+                    || tooShallow.Arguments.Length != different.Arguments.Length
+                    || !tooShallow.Arguments.Zip(different.Arguments, SameValue).All(static equal => equal)
+                )
+                    continue;
+
+                var removed = CollectRemovableLookup(loaded, record, hierarchy, targetDepth, actualDepth, klass, comparison, equality, extra: null);
+                if (removed is null)
+                    continue;
+
+                var next = body.ValueCount;
+                var tested = new IrValue(next++, instance.Type);
+                var zero = new IrValue(next++, instance.Type);
+                var replacement = new IrNumeric(
+                    equality.Address,
+                    equality.Operation == IrNumericOperation.Equal ? IrNumericOperation.NotEqual : IrNumericOperation.Equal,
+                    [tested, zero],
+                    equality.Result
+                );
+                return ApplyRewrite(
+                    body,
+                    next,
+                    klass,
+                    guard.Id,
+                    bounds.Address,
+                    sufficient,
+                    block.Id,
+                    removed,
+                    [
+                        new IrTypeCheck(equality.Address, IrTypeCheckKind.IsInst, instance, targetType, tested),
+                        new IrConstant(equality.Address, zero, 0),
+                        replacement,
+                    ]
+                );
+            }
+
+            if (block.Terminator is IrBranch or IrReturn)
+            {
+                var eqCandidates = block
+                    .Instructions.OfType<IrNumeric>()
+                    .Where(static n => n.Operation is IrNumericOperation.Equal or IrNumericOperation.NotEqual && n.Inputs.Length == 2);
+                foreach (var equality in eqCandidates)
+                {
+                    if (
+                        !TryMatchHierarchyLookup(
+                            block,
+                            equality,
+                            equality.Inputs[0],
+                            equality.Inputs[1],
+                            out var targetType,
+                            out var loaded,
+                            out var record,
+                            out var hierarchy,
+                            out var targetDepth,
+                            out var actualDepth,
+                            out var klass,
+                            out var instance,
+                            out var guard,
+                            out var bounds,
+                            out var comparison,
+                            out var sufficient,
+                            out var tooShallow
+                        )
+                    )
+                        continue;
+
+                    IrValue shallowValue;
+                    IrValue deepValue;
+                    tooShallow = FollowConstantBranch(tooShallow);
+                    if (block.Terminator is IrBranch { Edge: var matchExit })
+                    {
+                        if (
+                            tooShallow.Target != matchExit.Target
+                            || tooShallow.Arguments.Length != matchExit.Arguments.Length
+                            || tooShallow.Arguments.IsEmpty
+                        )
+                            continue;
+                        var diffIdx = -1;
+                        var multipleDiffs = false;
+                        for (var i = 0; i < tooShallow.Arguments.Length; i++)
+                        {
+                            if (SameValue(tooShallow.Arguments[i], matchExit.Arguments[i]))
+                                continue;
+                            if (diffIdx >= 0)
+                            {
+                                multipleDiffs = true;
+                                break;
+                            }
+                            diffIdx = i;
+                        }
+                        if (multipleDiffs || diffIdx < 0)
+                            continue;
+                        shallowValue = tooShallow.Arguments[diffIdx];
+                        deepValue = matchExit.Arguments[diffIdx];
+                    }
+                    else if (
+                        block.Terminator is IrReturn { Values: [var retDeep] }
+                        && cfg.GetBlock(tooShallow.Target)
+                            is { Parameters.IsEmpty: true, Terminator: IrReturn { Values: [var retShallow] } } shallowReturn
+                        && shallowReturn.Instructions.All(static i => i is IrConstant)
+                    )
+                    {
+                        shallowValue = retShallow;
+                        deepValue = retDeep;
+                    }
+                    else
+                        continue;
+
+                    // Both the shallow path and a mismatching hierarchy entry must
+                    // produce the same value. The match itself can select any SSA value.
+                    var selected = defs.GetDefinition(deepValue).Instruction as IrSelect;
+                    var equalOnMatch = equality.Operation == IrNumericOperation.Equal;
+                    var asCast = false;
+                    if (selected is not null)
+                    {
+                        var mismatch = equalOnMatch ? selected.WhenFalse : selected.WhenTrue;
+                        var match = equalOnMatch ? selected.WhenTrue : selected.WhenFalse;
+                        if (selected.Condition != equality.Result || defs.GetUses(selected.Result).Length != 1 || !SameValue(mismatch, shallowValue))
+                            continue;
+                        asCast = match == instance && constants.TryGetValue(shallowValue.Id, out var nullBits) && nullBits == 0;
+                    }
+                    else if (
+                        deepValue != equality.Result
+                        || !constants.TryGetValue(shallowValue.Id, out var fallback)
+                        || fallback != (equalOnMatch ? 0UL : 1UL)
+                    )
+                        continue;
+
+                    if (defs.GetUses(equality.Result).Length != 1)
+                        continue;
+                    var remove = CollectRemovableLookup(loaded, record, hierarchy, targetDepth, actualDepth, klass, comparison, equality, selected);
+                    if (remove is null)
+                        continue;
+                    var next = body.ValueCount;
+                    var tested = asCast ? selected.Result : new IrValue(next++, instance.Type);
+                    var injected = new List<IrInstruction>
+                    {
+                        new IrTypeCheck(equality.Address, IrTypeCheckKind.IsInst, instance, targetType, tested),
+                    };
+                    if (!asCast)
+                    {
+                        var zero = new IrValue(next++, instance.Type);
+                        injected.Add(new IrConstant(equality.Address, zero, 0));
+                        injected.Add(
+                            new IrNumeric(
+                                equality.Address,
+                                equalOnMatch ? IrNumericOperation.NotEqual : IrNumericOperation.Equal,
+                                [tested, zero],
+                                equality.Result
+                            )
+                        );
+                        if (selected is not null)
+                            injected.Add(selected);
+                    }
+                    return ApplyRewrite(body, next, klass, guard.Id, bounds.Address, sufficient, block.Id, remove, [.. injected]);
+                }
+            }
+        }
+        return body;
+
+        bool SameValue(IrValue left, IrValue right) =>
+            left == right
+            || left.Type == right.Type && constants.TryGetValue(left.Id, out var a) && constants.TryGetValue(right.Id, out var b) && a == b;
+
+        IrEdge FollowConstantBranch(IrEdge edge)
+        {
+            // LLVM may materialize the fallback in its own block before the join.
+            // Its constants can be compared by value without executing that block.
+            var target = cfg.GetBlock(edge.Target);
+            return target.Parameters.IsEmpty && target.Terminator is IrBranch branch && target.Instructions.All(static i => i is IrConstant)
+                ? branch.Edge
+                : edge;
+        }
+
+        bool TryMatchHierarchyLookup(
+            IrBlock block,
+            IrNumeric equality,
+            IrValue left,
+            IrValue right,
+            out TypeInfo targetType,
+            out IrValue loaded,
+            out IrValue record,
+            out IrValue hierarchy,
+            out IrValue targetDepth,
+            out IrValue actualDepth,
+            out IrValue klass,
+            out IrValue instance,
+            out IrBlock guard,
+            out IrConditionalBranch bounds,
+            out IrNumeric comparison,
+            out IrEdge sufficient,
+            out IrEdge tooShallow
+        )
+        {
+            targetType = null;
+            loaded = record = hierarchy = targetDepth = actualDepth = klass = instance = default;
+            guard = null;
+            bounds = null;
+            comparison = null;
+            sufficient = tooShallow = default;
+
             var target = left;
-            var loaded = right;
+            loaded = right;
             if (types[target.Id].Kind != ManagedValueKind.ClassPointer)
                 (target, loaded) = (loaded, target);
             if (
@@ -36,37 +270,46 @@ internal static class ClassHierarchyRecoverer
                     is not {
                         Kind: ManagedValueKind.ClassPointer,
                         IsExactClassPointer: true,
-                        Type: { IsValueType: false, IsInterface: false, IsArray: false, IsGenericParameter: false } targetType
+                        Type: { IsValueType: false, IsInterface: false, IsArray: false, IsGenericParameter: false } resolvedTarget
                     }
-                || !Load(loaded, 0, layout.PointerSize, out var record)
+                || !Load(loaded, 0, layout.PointerSize, out record)
             )
-                continue;
+                return false;
+            targetType = resolvedTarget;
+
             var address = AddressAnalysis.DecomposePointer(record, defs);
             if (
-                address.Base is not { } hierarchy
-                || address.Index is not { } targetDepth
+                address.Base is not { } hBase
+                || address.Index is not { } tDepth
                 || address.Scale != layout.PointerSize
                 || address.Offset != -layout.PointerSize
-                || !Load(targetDepth, fields.Depth, 1, out var depthTarget)
+                || !Load(tDepth, fields.Depth, 1, out var depthTarget)
                 || depthTarget != target
-                || !Load(hierarchy, fields.Hierarchy, layout.PointerSize, out var klass)
-                || !Load(klass, 0, layout.PointerSize, out var instance)
+                || !Load(hBase, fields.Hierarchy, layout.PointerSize, out klass)
+                || !Load(klass, 0, layout.PointerSize, out instance)
                 || types[instance.Id].Kind != ManagedValueKind.ObjectReference
                 || cfg.GetIncomingEdges(block.Id) is not [var incoming]
             )
-                continue;
-            var guard = cfg.GetBlock(incoming.SourceBlockId);
+                return false;
+            hierarchy = hBase;
+            targetDepth = tDepth;
+
+            guard = cfg.GetBlock(incoming.SourceBlockId);
             if (
-                guard.Terminator is not IrConditionalBranch bounds
-                || defs.GetDefinition(bounds.Condition).Instruction is not IrNumeric { Inputs: [var a, var b] } comparison
+                guard.Terminator is not IrConditionalBranch guardBounds
+                || defs.GetDefinition(guardBounds.Condition).Instruction is not IrNumeric { Inputs: [var a, var b] } guardComp
             )
-                continue;
-            var actualDepth =
+                return false;
+            bounds = guardBounds;
+            comparison = guardComp;
+
+            actualDepth =
                 a == targetDepth ? b
                 : b == targetDepth ? a
                 : default;
             if (actualDepth == default || !Load(actualDepth, fields.Depth, 1, out var depthClass) || depthClass != klass)
-                continue;
+                return false;
+
             var sufficientWhenTrue = comparison.Operation switch
             {
                 IrNumericOperation.LessOrEqualUnsigned when a == targetDepth => true,
@@ -76,42 +319,47 @@ internal static class ClassHierarchyRecoverer
                 _ => (bool?)null,
             };
             if (sufficientWhenTrue is not { } takeTrue)
-                continue;
-            if (
-                defs.GetUses(comparison.Result) is not [{ Kind: ValueUseKind.TerminatorCondition, BlockId: var guardId }]
-                || guardId != guard.Id
-                || defs.GetUses(equality.Result) is not [{ Kind: ValueUseKind.TerminatorCondition, BlockId: var matchId }]
-                || matchId != block.Id
-            )
-                continue;
-            var sufficient = takeTrue ? bounds.WhenTrue : bounds.WhenFalse;
-            var tooShallow = takeTrue ? bounds.WhenFalse : bounds.WhenTrue;
-            var different = equality.Operation == IrNumericOperation.Equal ? matched.WhenFalse : matched.WhenTrue;
-            if (
-                sufficient.Target != block.Id
-                || tooShallow.Target != different.Target
-                || !tooShallow.Arguments.SequenceEqual(different.Arguments)
-                || !NonNullAt(instance, guard.Id)
-            )
-                continue;
+                return false;
+            if (defs.GetUses(comparison.Result) is not [{ Kind: ValueUseKind.TerminatorCondition, BlockId: var guardId }] || guardId != guard.Id)
+                return false;
 
+            sufficient = takeTrue ? bounds.WhenTrue : bounds.WhenFalse;
+            tooShallow = takeTrue ? bounds.WhenFalse : bounds.WhenTrue;
+            return sufficient.Target == block.Id;
+        }
+
+        HashSet<IrInstruction> CollectRemovableLookup(
+            IrValue loaded,
+            IrValue record,
+            IrValue hierarchy,
+            IrValue targetDepth,
+            IrValue actualDepth,
+            IrValue klass,
+            IrNumeric comparison,
+            IrNumeric equality,
+            IrInstruction extra
+        )
+        {
             var removed = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance);
             foreach (var value in new[] { loaded, hierarchy, targetDepth, actualDepth, klass })
                 removed.Add(defs.GetDefinition(value).Instruction);
             removed.Add(comparison);
             removed.Add(equality);
+            if (extra is not null)
+                removed.Add(extra);
             AddAddress(record);
+            var lookupBlock = cfg.GetBlock(defs.GetDefinition(loaded).BlockId);
             // The former bounds-success block is now unconditional. It may contain
             // only the checked lookup and nontrapping address calculations.
-            if (block.Instructions.Any(i => !removed.Contains(i) && (IrSemantics.HasSideEffects(i) || IrSemantics.MayTrap(i))))
-                continue;
+            if (lookupBlock.Instructions.Any(i => !removed.Contains(i) && (IrSemantics.HasSideEffects(i) || IrSemantics.MayTrap(i))))
+                return null;
             bool restored;
             do
             {
                 restored = false;
                 foreach (var candidate in removed.ToArray())
                 {
-                    if (candidate == comparison || candidate == equality)
+                    if (candidate == comparison || candidate == equality || candidate == extra)
                         continue;
                     if (
                         IrSemantics
@@ -130,43 +378,7 @@ internal static class ClassHierarchyRecoverer
                     }
                 }
             } while (restored);
-            if (!removed.Contains(defs.GetDefinition(loaded).Instruction))
-                continue;
-            var next = body.ValueCount;
-            var tested = new IrValue(next++, instance.Type);
-            var zero = new IrValue(next++, instance.Type);
-            var replacement = new IrNumeric(
-                equality.Address,
-                equality.Operation == IrNumericOperation.Equal ? IrNumericOperation.NotEqual : IrNumericOperation.Equal,
-                [tested, zero],
-                equality.Result
-            );
-            var rewritten = body with
-            {
-                ValueCount = next,
-                Blocks =
-                [
-                    .. body.Blocks.Select(bk =>
-                        bk with
-                        {
-                            Instructions =
-                            [
-                                .. bk.Instructions.Where(i => !removed.Contains(i)),
-                                .. bk.Id == block.Id
-                                    ? new IrInstruction[]
-                                    {
-                                        new IrTypeCheck(equality.Address, IrTypeCheckKind.IsInst, instance, targetType, tested),
-                                        new IrConstant(equality.Address, zero, 0),
-                                        replacement,
-                                    }
-                                    : [],
-                            ],
-                            Terminator = bk.Id == guard.Id ? new IrBranch(bounds.Address, sufficient) : bk.Terminator,
-                        }
-                    ),
-                ],
-            };
-            return RecoveryFinalizer.SimplifyGraph(rewritten);
+            return removed.Contains(defs.GetDefinition(loaded).Instruction) ? removed : null;
 
             void AddAddress(IrValue value)
             {
@@ -176,7 +388,66 @@ internal static class ClassHierarchyRecoverer
                     AddAddress(operand);
             }
         }
-        return body;
+
+        IrMethodBody ApplyRewrite(
+            IrMethodBody currentBody,
+            int nextValueCount,
+            IrValue classPointer,
+            int guardId,
+            ulong guardAddress,
+            IrEdge sufficientEdge,
+            int matchBlockId,
+            HashSet<IrInstruction> removed,
+            IrInstruction[] injected
+        )
+        {
+            var header = (IrLoad)defs.GetDefinition(classPointer).Instruction;
+            var checkReceiver = removed.Contains(header) && !NonNullAt(header.Pointer, classPointer);
+            var nextBlock = currentBody.Blocks.Max(static b => b.Id) + 1;
+            var blocks = ImmutableArray.CreateBuilder<IrBlock>();
+            foreach (var block in currentBody.Blocks)
+            {
+                var instructions = ImmutableArray.CreateBuilder<IrInstruction>();
+                var id = block.Id;
+                var parameters = block.Parameters;
+                foreach (var instruction in block.Instructions)
+                {
+                    if (checkReceiver && ReferenceEquals(instruction, header))
+                    {
+                        // isinst accepts null. Keep the object-header dereference's
+                        // null exception at its original position, before later effects.
+                        var continuation = nextBlock++;
+                        var failure = nextBlock++;
+                        blocks.Add(
+                            new(
+                                id,
+                                parameters,
+                                instructions.ToImmutable(),
+                                new IrConditionalBranch(header.Address, header.Pointer, new(continuation, []), new(failure, []))
+                            )
+                        );
+                        blocks.Add(new(failure, [], [], new IrThrowRuntimeException(header.Address, RuntimeExceptionKind.NullReference)));
+                        id = continuation;
+                        parameters = [];
+                        instructions.Clear();
+                    }
+                    if (!removed.Contains(instruction))
+                        instructions.Add(instruction);
+                }
+                if (block.Id == matchBlockId)
+                    instructions.AddRange(injected);
+                blocks.Add(
+                    new(
+                        id,
+                        parameters,
+                        instructions.ToImmutable(),
+                        block.Id == guardId ? new IrBranch(guardAddress, sufficientEdge) : block.Terminator
+                    )
+                );
+            }
+            var rewritten = currentBody with { ValueCount = nextValueCount, Blocks = blocks.ToImmutable() };
+            return RecoveryFinalizer.SimplifyGraph(rewritten);
+        }
 
         bool Load(IrValue value, int offset, int width, out IrValue pointer)
         {
@@ -192,8 +463,30 @@ internal static class ClassHierarchyRecoverer
             return true;
         }
 
-        bool NonNullAt(IrValue instance, int blockId)
+        bool NonNullAt(IrValue instance, IrValue classPointer)
         {
+            var header = defs.GetDefinition(classPointer);
+            if (defs.GetDefinition(instance).Instruction is IrNewObject or IrNewArray or IrStringLiteral)
+                return true;
+            // A completed dereference on every path to the header load also proves
+            // non-null. Retain that original operation and its exception position.
+            foreach (var use in defs.GetUses(instance))
+            {
+                if (
+                    use.Kind != ValueUseKind.InstructionOperand
+                    || !dominators.DominatesInstruction(use.BlockId, use.InstructionIndex, header.BlockId, header.InstructionIndex)
+                )
+                    continue;
+                var instruction = cfg.GetBlock(use.BlockId).Instructions[use.InstructionIndex];
+                if (
+                    instruction is IrFieldLoad field && field.Instance == instance
+                    || instruction is IrFieldStore store && store.Instance == instance
+                    || instruction is IrArrayLength length && length.Array == instance
+                    || instruction is IrManagedCall { DispatchKind: IrManagedCallKind.Virtual or IrManagedCallKind.Interface } call
+                        && call.Receiver == instance
+                )
+                    return true;
+            }
             foreach (var candidate in body.Blocks)
             {
                 if (candidate.Terminator is not IrConditionalBranch branch)
@@ -209,7 +502,7 @@ internal static class ClassHierarchyRecoverer
                     condition == instance
                     && edge.Target != cfg.EntryBlock.Id
                     && cfg.GetIncomingEdges(edge.Target).Length == 1
-                    && dominators.Dominates(edge.Target, blockId)
+                    && dominators.Dominates(edge.Target, header.BlockId)
                 )
                     return true;
             }

@@ -1,3 +1,4 @@
+using System.Numerics;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Intermediate;
 
@@ -101,12 +102,52 @@ public sealed class KnownBitsAnalysis
                             one &= argBits.KnownOne;
                         }
                         if (hasAny)
+                        {
+                            if (iterations >= 4 && _initialized[param.Id])
+                            {
+                                var prev = _bitsByValueId[param.Id];
+                                if ((zero & prev.KnownZero) != prev.KnownZero || (one & prev.KnownOne) != prev.KnownOne)
+                                {
+                                    var trailingZeros = BitOperations.TrailingZeroCount(~zero);
+                                    var widthMask = width == 32 ? uint.MaxValue : ulong.MaxValue;
+                                    zero =
+                                        trailingZeros == 0 ? 0UL
+                                        : trailingZeros >= width ? widthMask
+                                        : (1UL << trailingZeros) - 1;
+                                    one = 0;
+                                }
+                            }
                             changed |= Update(param, new(width, zero, one));
+                        }
                     }
                 }
 
                 foreach (var instruction in block.Instructions)
                     changed |= EvaluateInstruction(instruction, sccp);
+            }
+        }
+
+        if (changed)
+        {
+            Array.Clear(_bitsByValueId);
+            Array.Clear(_initialized);
+            foreach (var blockId in cfg.ReversePostOrder)
+            {
+                if (sccp is not null && !sccp.IsBlockExecutable(blockId))
+                    continue;
+                var block = cfg.GetBlock(blockId);
+                foreach (var param in block.Parameters)
+                {
+                    if (IsInteger(param.Type, out var width))
+                    {
+                        SetInitial(
+                            param,
+                            sccp is not null && sccp.TryGetConstant(param, out var c) ? KnownBits.FromConstant(width, c) : KnownBits.Unknown(width)
+                        );
+                    }
+                }
+                foreach (var instruction in block.Instructions)
+                    _ = EvaluateInstruction(instruction, sccp);
             }
         }
     }
@@ -195,6 +236,21 @@ public sealed class KnownBitsAnalysis
             case IrNumericOperation.GreaterOrEqualFloat:
                 return new(32, uint.MaxValue & ~1UL, 0);
 
+            case IrNumericOperation.Add:
+            {
+                var a = GetKnownBits(numeric.Inputs[0]);
+                var b = GetKnownBits(numeric.Inputs[1]);
+                var aMax = ~a.KnownZero & mask;
+                var aMin = a.KnownOne & aMax;
+                var bMax = ~b.KnownZero & mask;
+                var bMin = b.KnownOne & bMax;
+                var carryMin = (unchecked(aMin + bMin) ^ aMin ^ bMin) & mask;
+                var carryMax = (unchecked(aMax + bMax) ^ aMax ^ bMax) & mask;
+                var unknown = (~(a.KnownZero | a.KnownOne) | ~(b.KnownZero | b.KnownOne) | (carryMax ^ carryMin)) & mask;
+                var known = ~unknown & mask;
+                var sum = unchecked(aMin + bMin) & mask;
+                return new(width, ~sum & known, sum & known);
+            }
             case IrNumericOperation.And:
             {
                 var a = GetKnownBits(numeric.Inputs[0]);

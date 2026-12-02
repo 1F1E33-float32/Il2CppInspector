@@ -1279,9 +1279,9 @@ public static class CilBodyValidator
             {
                 if (inst.Operand is ITypeDefOrRef)
                     push(MakeHandleSlot(method.Module, "RuntimeTypeHandle"));
-                else if (inst.Operand is IField)
+                else if (inst.Operand is IField { IsField: true })
                     push(MakeHandleSlot(method.Module, "RuntimeFieldHandle"));
-                else if (inst.Operand is IMethod)
+                else if (inst.Operand is IMethod { IsMethod: true })
                     push(MakeHandleSlot(method.Module, "RuntimeMethodHandle"));
                 else
                     return Fail("ldtoken requires a type, field or method token.");
@@ -1289,13 +1289,13 @@ public static class CilBodyValidator
             }
 
             case Code.Ldftn:
-                if (inst.Operand is not IMethod)
+                if (inst.Operand is not IMethod { IsMethod: true })
                     return Fail("ldftn requires an IMethod operand.");
                 push(StackSlot.NativeInt);
                 return AdvanceNext();
 
             case Code.Ldvirtftn:
-                if (inst.Operand is not IMethod)
+                if (inst.Operand is not IMethod { IsMethod: true })
                     return Fail("ldvirtftn requires an IMethod operand.");
                 if (!pop(out var vftnObj) || vftnObj.Kind is not (StackSlotKind.Object or StackSlotKind.Null))
                     return Fail("ldvirtftn requires an object reference on the stack.");

@@ -11,6 +11,7 @@
 | `WasmFrontend.Helpers.cs` | `IManagedFrontend` ABI call descriptors, indirect table lookup and symbol/structural runtime helper identification. |
 | `WasmFrontend.MetadataHelpers.cs` | Structural recognition of method RGCTX initialization, cached runtime type objects, Object.GetType wrappers and compare-exchange. |
 | `WasmFrontend.InternalCalls.cs` | Indexes metadata-declared InternalCall wrappers by verified cache, resolver, literal method name and native argument forwarding. |
+| `WasmFrontend.ProfileExceptions.cs` | Recognizes IL2CPP profile-exception helpers formatting `Method::GetFullName` into `System.NotSupportedException`. |
 | `WasmFrontend.RuntimeGlobals.cs` | Candidate scanning and SSA verification of `Il2CppDefaults` initialization, including Emscripten invoke wrappers and common corlib provenance. |
 | `WasmTranslator.cs` | Bounded instruction reading, operand validation, locals, globals, constants and references. |
 | `WasmTranslator.Control.cs` | Structured blocks, branches, loops, multi-value joins, direct/indirect calls and tail calls. |

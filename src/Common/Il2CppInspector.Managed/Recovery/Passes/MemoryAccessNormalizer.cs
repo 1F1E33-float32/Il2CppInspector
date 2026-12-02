@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
+using Il2CppInspector.Managed.Analysis.DataFlow;
 using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Frontends;
 using Il2CppInspector.Managed.Intermediate;
@@ -137,9 +138,14 @@ internal static class MemoryAccessNormalizer
             for (var index = 0; index < block.Parameters.Length; index++)
             {
                 var parameter = block.Parameters[index];
-                if (types[parameter.Id].Kind != ManagedValueKind.Conflict)
+                var kind = types[parameter.Id].Kind;
+                if (kind is not (ManagedValueKind.Conflict or ManagedValueKind.Scalar or ManagedValueKind.ObjectReference))
                     continue;
                 var uses = defUse.GetUses(parameter);
+                if (TryHoistMergedLoads(body, cfg, defUse, block, index, parameter, uses, layout, types, out var hoisted))
+                    return hoisted;
+                if (kind != ManagedValueKind.Conflict)
+                    continue;
                 var width = 0;
                 var compatibleUses = !uses.IsEmpty;
                 foreach (var use in uses)
@@ -194,7 +200,7 @@ internal static class MemoryAccessNormalizer
                         continue;
                     var isStatic = type.Kind == ManagedValueKind.StaticFieldsPointer;
                     var found = isStatic
-                        ? layout.TryResolveStaticFieldChain(type.Type, 0, elementSize, elementType, out var chain)
+                        ? layout.TryResolveStaticFieldChain(type.Type, 0, elementSize, elementType, out var chain, type.Flag)
                         : layout.TryResolveInstanceFieldChain(type.Type, true, 0, elementSize, elementType, out chain);
                     if (!found || !Il2CppRuntimeLayout.TypesMatch(chain[^1].FieldType, elementType))
                     {
@@ -244,9 +250,244 @@ internal static class MemoryAccessNormalizer
                     };
                     blocks[sourceIndex] = source with { Terminator = terminator };
                 }
+                // New edge blocks change the incoming tuples. Rebuild the CFG and
+                // type facts before normalizing another parameter of this join.
+                return body with { Blocks = [.. blocks, .. edgeBlocks], ValueCount = nextValue };
             }
         }
-        return nextValue == body.ValueCount ? body : body with { Blocks = [.. blocks, .. edgeBlocks], ValueCount = nextValue };
+        return body;
+    }
+
+    private static bool TryHoistMergedLoads(
+        IrMethodBody body,
+        ControlFlowGraph cfg,
+        DefUseIndex defUse,
+        IrBlock block,
+        int parameterIndex,
+        IrValue parameter,
+        ImmutableArray<ValueUse> uses,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> types,
+        out IrMethodBody rewrittenBody
+    )
+    {
+        rewrittenBody = body;
+        var objectJoin = types[parameter.Id].Kind == ManagedValueKind.ObjectReference;
+        if (uses.IsEmpty || objectJoin && uses.Length != 1)
+            return false;
+        var blockIndex = cfg.GetBlockIndex(block.Id);
+        var loadSet = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance);
+        var replacements = new Dictionary<int, IrValue>();
+        var maxLoadIndex = -1;
+        IrMemoryAccess templateAccess = default;
+        foreach (var use in uses)
+        {
+            if (
+                use.Kind != ValueUseKind.InstructionOperand
+                || use.BlockId != block.Id
+                || block.Instructions[use.InstructionIndex] is not IrLoad { Access: { MemoryIndex: 0 } access } load
+                || !objectJoin && access.Offset != 0
+                || access.Width != layout.PointerSize
+                || load.Pointer != parameter
+                || load.Result.Type != parameter.Type
+            )
+                return false;
+            templateAccess = access;
+            loadSet.Add(load);
+            replacements[load.Result.Id] = parameter;
+            maxLoadIndex = Math.Max(maxLoadIndex, use.InstructionIndex);
+        }
+        for (var i = 0; i < maxLoadIndex; i++)
+        {
+            var prior = block.Instructions[i];
+            if (!loadSet.Contains(prior) && (IrSemantics.HasSideEffects(prior) || IrSemantics.MayTrap(prior)))
+                return false;
+        }
+        var incoming = cfg.GetIncomingEdges(block.Id);
+        if (incoming.IsEmpty || incoming.Any(edge => edge.SourceBlockId == block.Id))
+            return false;
+        // LLVM can sink a common field read below a phi of unrelated constructed types.
+        // If their common base still describes the field, ordinary recovery suffices.
+        if (
+            objectJoin
+            && layout.TryResolveInstanceFieldChain(types[parameter.Id].Type, false, templateAccess.Offset, templateAccess.Width, null, out _)
+        )
+            return false;
+        TypeInfo commonField = null;
+        foreach (var edge in incoming)
+        {
+            var arg = edge.Edge.Arguments[parameterIndex];
+            if (arg == parameter || (uint)arg.Id >= (uint)types.Length)
+                return false;
+            var argType = types[arg.Id];
+            var elementType = argType.Type;
+            if (objectJoin)
+            {
+                if (
+                    argType is not { Kind: ManagedValueKind.ObjectReference, Type: { IsValueType: false, IsArray: false } owner }
+                    || !layout.TryResolveInstanceFieldChain(owner, false, templateAccess.Offset, templateAccess.Width, null, out var fields)
+                    || fields.Any(static f => Il2CppRuntimeLayout.IsExplicitLayout(f.DeclaringType))
+                )
+                    return false;
+                var field = fields[^1].FieldType;
+                if (
+                    layout.GetValueStorageSize(field) != templateAccess.Width
+                    || GuardAndHelperRewriter.ValueLoadIrType(field, layout.PointerSize) != parameter.Type
+                    || commonField is not null && !Il2CppRuntimeLayout.TypesMatch(commonField, field)
+                )
+                    return false;
+                commonField = field;
+                continue;
+            }
+            if (argType.Kind == ManagedValueKind.Scalar)
+            {
+                var address = AddressAnalysis.DecomposePointer(arg, defUse);
+                if (
+                    address.IsConstant
+                    && address.Offset > 0
+                    && layout.TryGetMetadataUsage((ulong)address.Offset, out var usage)
+                    && usage.Kind == MetadataUsageKind.StringLiteral
+                )
+                    continue;
+                if (
+                    address.Base is not { } array
+                    || address.Index is null
+                    || address.Scale % layout.PointerSize != 0
+                    || types[array.Id] is not { Kind: ManagedValueKind.ObjectReference, Type: { IsArray: true } arrayType }
+                    || arrayType.GetArrayRank() != 1
+                    || (address.Offset - layout.ArrayHeaderSize) % layout.PointerSize != 0
+                )
+                    return false;
+                elementType = arrayType.ElementType;
+            }
+            else if (argType.Kind == ManagedValueKind.StaticFieldsPointer)
+            {
+                if (!layout.TryResolveStaticFieldChain(elementType, 0, layout.PointerSize, null, out var chain, argType.Flag))
+                    return false;
+                elementType = chain[^1].FieldType;
+            }
+            else if (argType.Kind is not (ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress))
+                return false;
+            if (elementType is not { IsValueType: false, IsByRef: false, IsPointer: false, IsGenericParameter: false })
+                return false;
+        }
+
+        var nextValue = body.ValueCount;
+        var nextBlock = body.Blocks.Max(static b => b.Id) + 1;
+        var edgeBlocks = new List<IrBlock>();
+        var updatedBlocks = body.Blocks.ToArray();
+        foreach (var sourceId in incoming.Select(static e => e.SourceBlockId).Distinct())
+        {
+            var sourceIndex = cfg.GetBlockIndex(sourceId);
+            var source = updatedBlocks[sourceIndex];
+            IrEdge MapEdge(IrEdge edge)
+            {
+                if (edge.Target != block.Id)
+                    return edge;
+                var loaded = new IrValue(nextValue++, parameter.Type);
+                var edgeBlock = nextBlock++;
+                edgeBlocks.Add(
+                    new(
+                        edgeBlock,
+                        [],
+                        [new IrLoad(source.Terminator.Address, templateAccess, edge.Arguments[parameterIndex], loaded)],
+                        new IrBranch(source.Terminator.Address, edge with { Arguments = edge.Arguments.SetItem(parameterIndex, loaded) })
+                    )
+                );
+                return new(edgeBlock, []);
+            }
+            var terminator = source.Terminator switch
+            {
+                IrBranch branch => branch with { Edge = MapEdge(branch.Edge) },
+                IrConditionalBranch branch => branch with { WhenTrue = MapEdge(branch.WhenTrue), WhenFalse = MapEdge(branch.WhenFalse) },
+                IrSwitch branch => branch with { Cases = [.. branch.Cases.Select(MapEdge)], Default = MapEdge(branch.Default) },
+                _ => source.Terminator,
+            };
+            updatedBlocks[sourceIndex] = source with { Terminator = terminator };
+        }
+
+        updatedBlocks[blockIndex] = block with { Instructions = [.. block.Instructions.Where(i => !loadSet.Contains(i))] };
+
+        IrValue MapValue(IrValue v) => replacements.GetValueOrDefault(v.Id, v);
+        var finalBlocks = updatedBlocks
+            .Concat(edgeBlocks)
+            .Select(b =>
+                b with
+                {
+                    Instructions = [.. b.Instructions.Select(i => IrSemantics.RewriteOperands(i, MapValue))],
+                    Terminator = IrSemantics.RewriteTerminator(b.Terminator, MapValue),
+                }
+            )
+            .ToImmutableArray();
+        rewrittenBody = body with { Blocks = finalBlocks, ValueCount = nextValue };
+        return true;
+    }
+
+    public static IrMethodBody NormalizeDisjointBitwiseOffsets(IrMethodBody body)
+    {
+        if (
+            !body.Blocks.Any(static b =>
+                b.Instructions.Any(static i => i is IrNumeric { Operation: IrNumericOperation.Or, Result.Type: IrType.Int32 })
+            )
+        )
+            return body;
+        var cfg = new ControlFlowGraph(body);
+        var knownBits = KnownBitsAnalysis.Analyze(cfg);
+        var defUse = new DefUseIndex(body);
+        var entryBlockId = body.Blocks[0].Id;
+        var changed = false;
+        var blocks = ImmutableArray.CreateBuilder<IrBlock>(body.Blocks.Length);
+        foreach (var block in body.Blocks)
+        {
+            var instructions = ImmutableArray.CreateBuilder<IrInstruction>(block.Instructions.Length);
+            foreach (var inst in block.Instructions)
+            {
+                if (
+                    inst is IrNumeric { Operation: IrNumericOperation.Or, Result.Type: IrType.Int32, Inputs: [var left, var right] } numeric
+                    && TryNormalizeDisjointOr(left, right, entryBlockId, defUse, knownBits, out var baseValue, out var offsetValue)
+                )
+                {
+                    instructions.Add(numeric with { Operation = IrNumericOperation.Add, Inputs = [baseValue, offsetValue] });
+                    changed = true;
+                    continue;
+                }
+                instructions.Add(inst);
+            }
+            blocks.Add(block with { Instructions = instructions.ToImmutable() });
+        }
+        return changed ? body with { Blocks = blocks.MoveToImmutable() } : body;
+
+        static bool TryNormalizeDisjointOr(
+            IrValue left,
+            IrValue right,
+            int entryBlockId,
+            DefUseIndex defUse,
+            KnownBitsAnalysis knownBits,
+            out IrValue baseValue,
+            out IrValue offsetValue
+        )
+        {
+            baseValue = left;
+            offsetValue = right;
+            if (
+                defUse.IsDefined(left)
+                && defUse.GetDefinition(left).Instruction is IrConstant
+                && (!defUse.IsDefined(right) || defUse.GetDefinition(right).Instruction is not IrConstant)
+            )
+                (baseValue, offsetValue) = (right, left);
+            if (!defUse.IsDefined(offsetValue) || defUse.GetDefinition(offsetValue).Instruction is not IrConstant { Bits: var rawBits })
+                return false;
+            var mask = rawBits & uint.MaxValue;
+            if (mask is 0 or > 64 || (knownBits.GetKnownBits(baseValue).KnownZero & mask) != mask || !defUse.IsDefined(baseValue))
+                return false;
+            var baseDef = defUse.GetDefinition(baseValue);
+            return baseDef.Kind == ValueDefinitionKind.BlockParameter && baseDef.BlockId != entryBlockId
+                || baseDef.Instruction is IrNumeric { Operation: IrNumericOperation.Add or IrNumericOperation.Multiply }
+                || baseDef.Instruction is IrNumeric { Operation: IrNumericOperation.ShiftLeft, Inputs: [_, var shiftVal] }
+                    && defUse.IsDefined(shiftVal)
+                    && defUse.GetDefinition(shiftVal).Instruction is IrConstant { Bits: var shiftBits }
+                    && (shiftBits & 31) < 16;
+        }
     }
 
     public static IrMethodBody SplitSelectedAddresses(IrMethodBody body, ImmutableArray<ManagedValueType> types)

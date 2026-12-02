@@ -236,6 +236,8 @@ public static class InstructionSimplifier
         var anyChanged = false;
         var rewrittenBlocks = new IrBlock[cfg.BlockCount];
         var expressionScope = new Dictionary<ExpressionKey, IrValue>();
+        var equalityFacts = new Dictionary<(int, int), bool>();
+        var introducedFacts = new Dictionary<int, (int, int)>();
         var stack = new Stack<(int BlockIndex, bool Exiting, List<ExpressionKey> AddedKeys)>();
         stack.Push((0, false, null));
 
@@ -245,6 +247,8 @@ public static class InstructionSimplifier
             var (blockIndex, exiting, addedKeys) = stack.Pop();
             if (exiting)
             {
+                if (introducedFacts.Remove(blockIndex, out var introduced))
+                    equalityFacts.Remove(introduced);
                 for (var i = addedKeys.Count - 1; i >= 0; i--)
                     expressionScope.Remove(addedKeys[i]);
                 continue;
@@ -255,6 +259,17 @@ public static class InstructionSimplifier
 
             var block = cfg.Blocks[blockIndex];
             var emitted = new List<IrInstruction>(block.Instructions.Length);
+            // A single incoming branch edge fixes its comparison throughout this
+            // dominator subtree, including comparisons with reversed operands.
+            if (
+                blockIndex != 0
+                && cfg.GetIncomingEdges(block.Id) is [var incoming]
+                && rewrittenBlocks[cfg.GetBlockIndex(incoming.SourceBlockId)]?.Terminator is IrConditionalBranch branch
+                && defByValueId[branch.Condition.Id] is IrNumeric predicate
+                && TryEqualityKey(predicate, out var predicateKey)
+                && equalityFacts.TryAdd(predicateKey, (predicate.Operation == IrNumericOperation.Equal) == (branch.WhenTrue.Target == block.Id))
+            )
+                introducedFacts.Add(blockIndex, predicateKey);
 
             IrValue EmitConstant(ulong address, IrType type, ulong bits)
             {
@@ -305,6 +320,16 @@ public static class InstructionSimplifier
                 if (!ReferenceEquals(inst, originalInst))
                     anyChanged = true;
 
+                if (inst is IrNumeric comparison && TryEqualityKey(comparison, out var factKey) && equalityFacts.TryGetValue(factKey, out var equal))
+                {
+                    valueMap[comparison.Result.Id] = EmitConstant(
+                        inst.Address,
+                        IrType.Int32,
+                        (comparison.Operation == IrNumericOperation.Equal) == equal ? 1UL : 0UL
+                    );
+                    anyChanged = true;
+                    continue;
+                }
                 if (
                     TrySimplifyInstruction(
                         inst,
@@ -359,6 +384,18 @@ public static class InstructionSimplifier
 
         changed = anyChanged;
         return anyChanged ? body with { Blocks = orderedBlocks.MoveToImmutable(), ValueCount = nextValueId } : body;
+
+        static bool TryEqualityKey(IrNumeric numeric, out (int, int) key)
+        {
+            key = default;
+            if (
+                numeric is not { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual, Inputs: [var left, var right] }
+                || left.Type is not (IrType.Int32 or IrType.Int64)
+            )
+                return false;
+            key = left.Id < right.Id ? (left.Id, right.Id) : (right.Id, left.Id);
+            return true;
+        }
     }
 
     private static bool TrySimplifyInstruction(

@@ -24,11 +24,8 @@ internal static class RecoveryFinalizer
         Il2CppRuntimeLayout layout
     )
     {
-        var working = SweepDeadRuntimePointerLoads(body, method, frontend, layout, nativeSignature);
-        working = SimplifyGraph(working);
-        working = GuardAndHelperRewriter.ElideRedundantClassInits(working);
-        working = SweepDeadRuntimePointerLoads(working, method, frontend, layout, nativeSignature);
-        working = SimplifyGraph(working);
+        var working = GuardAndHelperRewriter.ElideRedundantClassInits(body);
+        working = SweepDeadRuntimePointerLoads(working, method, frontend, layout, nativeSignature, out _);
 
         var preTypes = ManagedTypePropagation.Analyze(working, method, frontend, layout, nativeSignature);
         var (abiLowered, managedParameters, paramEntryIndices, hasUnloweredAbiParams, finalSlots) = LowerEntryAbiSignature(
@@ -38,8 +35,7 @@ internal static class RecoveryFinalizer
             layout,
             preTypes
         );
-        working = SweepDeadRuntimePointerLoads(abiLowered, method, frontend, layout, nativeSignature: null, managedParameters);
-        working = SimplifyGraph(working);
+        working = SweepDeadRuntimePointerLoads(abiLowered, method, frontend, layout, nativeSignature: null, out _, managedParameters);
 
         var diagnostics = ImmutableArray.CreateBuilder<RecoveryDiagnostic>();
         if (hasUnloweredAbiParams)
@@ -88,6 +84,8 @@ internal static class RecoveryFinalizer
         var maxVal = Math.Max(body.ValueCount - 1, ManagedTypePropagation.ComputeMaxValueId(body));
         var current = body.ValueCount <= maxVal ? body with { ValueCount = maxVal + 1 } : body;
         current = DeadCodeEliminator.Eliminate(current);
+        var sccp = SparseConstantPropagation.Analyze(new ControlFlowGraph(current), new DefUseIndex(current));
+        current = InstructionSimplifier.MaterializeConstants(current, sccp, out _);
         var constants = ManagedTypePropagation.BuildConstantMap(current);
         current = CfgSimplifier.Simplify(current, value => constants.TryGetValue(value.Id, out var bits) ? bits : null);
         current = InstructionSimplifier.FoldTrivialBlockParameters(current, out _);
@@ -95,16 +93,18 @@ internal static class RecoveryFinalizer
         return current;
     }
 
-    private static IrMethodBody SweepDeadRuntimePointerLoads(
+    internal static IrMethodBody SweepDeadRuntimePointerLoads(
         IrMethodBody body,
         MethodBase method,
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
         AbiMethodSignature nativeSignature,
+        out bool removedLoads,
         ImmutableArray<ManagedParameter> managedParameters = default
     )
     {
-        var current = body;
+        removedLoads = false;
+        var current = SimplifyGraph(body);
         while (true)
         {
             var maxVal = Math.Max(current.ValueCount - 1, ManagedTypePropagation.ComputeMaxValueId(current));
@@ -153,7 +153,7 @@ internal static class RecoveryFinalizer
                     if (
                         inst is IrLoad ld
                         && !usedIds.Contains(ld.Result.Id)
-                        && IsRemovableDeadMetadataOrVTableLoad(ld, block, i, constants, defUse, types, dereferencedReceivers, layout)
+                        && IsRemovableDeadMetadataOrVTableLoad(ld, block, i, constants, defUse, types, dereferencedReceivers, frontend, layout)
                     )
                     {
                         changed = true;
@@ -171,13 +171,15 @@ internal static class RecoveryFinalizer
                 var checkedBody = LowerDeadObjectHeaderCheck(normalized, usedIds, defUse, types, layout);
                 if (ReferenceEquals(checkedBody, normalized))
                     break;
-                current = checkedBody;
+                removedLoads = true;
+                current = SimplifyGraph(checkedBody);
                 continue;
             }
 
+            removedLoads = true;
             current = normalized with { Blocks = blocks.ToImmutable() };
             current = MemoryAndCallRecoverer.SweepUnusedInterfaceLookups(current, frontend, layout);
-            current = DeadCodeEliminator.Eliminate(current);
+            current = SimplifyGraph(current);
         }
         return current;
     }
@@ -239,14 +241,28 @@ internal static class RecoveryFinalizer
         DefUseIndex defUse,
         ImmutableArray<ManagedValueType> types,
         HashSet<int> dereferencedReceivers,
+        IManagedFrontend frontend,
         Il2CppRuntimeLayout layout
     )
     {
-        if (constants.TryGetValue(load.Pointer.Id, out var constPtr) && layout.IsMappedDataAddress(constPtr + load.Access.Offset, load.Access.Width))
+        if (
+            constants.TryGetValue(load.Pointer.Id, out var constPtr)
+            && (
+                layout.IsMappedDataAddress(constPtr + load.Access.Offset, load.Access.Width)
+                || load.Access.Width == layout.PointerSize && frontend.IsCorlibImageGlobal(constPtr + load.Access.Offset)
+            )
+        )
             return true;
 
         var addr = AddressAnalysis.DecomposeMemoryAccess(load.Access, load.Pointer, defUse);
-        if (addr.IsConstant && addr.Offset > 0 && layout.IsMappedDataAddress((ulong)addr.Offset, load.Access.Width))
+        if (
+            addr.IsConstant
+            && addr.Offset > 0
+            && (
+                layout.IsMappedDataAddress((ulong)addr.Offset, load.Access.Width)
+                || load.Access.Width == layout.PointerSize && frontend.IsCorlibImageGlobal((ulong)addr.Offset)
+            )
+        )
             return true;
 
         if (addr.Base is not { } baseVal || addr.Index is not null || (uint)baseVal.Id >= (uint)types.Length)

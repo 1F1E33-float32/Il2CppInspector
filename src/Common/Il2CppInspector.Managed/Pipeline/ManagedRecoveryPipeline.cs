@@ -182,6 +182,9 @@ public sealed class ManagedRecoveryPipeline
         switch (recoveryResult.Status)
         {
             case RecoveryStatus.NoBody:
+                // An InternalCall declaration is implemented by the runtime and has a zero MethodDef RVA.
+                if (destinationMethod.IsInternalCall)
+                    destinationMethod.Body = null;
                 return RecordOutcome(
                     new(method, MethodPipelineStatus.NoBody, null, MapRecoveryDiagnostics(method, recoveryResult.Diagnostics)),
                     retainOutcomes

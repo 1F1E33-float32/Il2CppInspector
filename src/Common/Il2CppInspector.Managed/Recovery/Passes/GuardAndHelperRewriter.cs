@@ -26,18 +26,145 @@ internal static class GuardAndHelperRewriter
         var working = UnwrapTrampolinesAndConstantIndirectCalls(body, frontend, layout);
         working = InternalCallRecoverer.Rewrite(working, currentMethod, frontend);
         working = FoldLazyMetadataInitGuards(working, frontend, layout);
+        working = SpecializeMetadataJoins(working, layout);
 
-        var types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature);
-        working = ClassHierarchyRecoverer.Rewrite(working, layout, types);
-        working = InterfaceDispatchRecoverer.Rewrite(working, frontend, layout, types);
+        ImmutableArray<ManagedValueType> types;
+        while (true)
+        {
+            types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature);
+            var afterHierarchy = ClassHierarchyRecoverer.Rewrite(working, layout, types);
+            if (!ReferenceEquals(afterHierarchy, working))
+            {
+                working = afterHierarchy;
+                continue;
+            }
+            var afterInterface = InterfaceDispatchRecoverer.Rewrite(working, frontend, layout, types);
+            if (!ReferenceEquals(afterInterface, working))
+            {
+                working = afterInterface;
+                continue;
+            }
+            break;
+        }
         working = FoldMethodMetadataGuards(working, frontend, layout, types);
         working = FoldStaticConstructorGuards(working, frontend, layout, types);
 
         types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature);
-        working = FoldExactTypeChecks(working, layout, types);
+        working = FoldExactTypeChecks(working, frontend, layout, types);
         working = RecoverClassPointerComparisons(working, layout, types);
         working = RewriteHelpersInBlocks(working, frontend, layout, types);
+        working = FoldInlinedArrayStoreChecks(working, frontend, layout, types);
         return FoldAssignableTypeChecks(working, types);
+    }
+
+    internal static IrMethodBody RefineCheckedReceivers(IrMethodBody body, ImmutableArray<ManagedValueType> types)
+    {
+        var defs = BuildInstructionMap(body);
+        ControlFlowGraph cfg = null;
+        Dictionary<int, ulong> constants = null;
+        DominatorTree dominators = null;
+        DefUseIndex uses = null;
+        foreach (var block in body.Blocks)
+        {
+            if (block.Terminator is not IrConditionalBranch branch)
+                continue;
+            constants ??= ManagedTypePropagation.BuildConstantMap(body);
+            var (tested, trueWhenZero) = MatchZeroComparison(branch.Condition, defs, constants);
+            var matchWhenTrue = !trueWhenZero;
+            IrValue instance;
+            TypeInfo target;
+            IrValue? checkedValue = null;
+            switch (defs.GetValueOrDefault(tested.Id))
+            {
+                case IrTypeCheck { Kind: IrTypeCheckKind.IsInst } check:
+                    instance = check.Object;
+                    target = check.TargetType;
+                    checkedValue = check.Result;
+                    break;
+                case IrNumeric { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual, Inputs: [var a, var b] } comparison
+                    when TryMatchExactTypeEquality(a, b, defs, out instance, out target)
+                        || TryMatchExactTypeEquality(b, a, defs, out instance, out target):
+                    matchWhenTrue = (comparison.Operation == IrNumericOperation.Equal) != trueWhenZero;
+                    break;
+                default:
+                    continue;
+            }
+            if (
+                target.IsValueType
+                || target.IsInterface
+                || target.IsGenericParameter
+                || GetType(types, instance) is not { Kind: ManagedValueKind.ObjectReference, Type: { } source }
+                || ReferenceEquals(source, target)
+                || !ManagedValueType.IsAssignableToClassOrInterface(target, source)
+            )
+                continue;
+            cfg ??= new ControlFlowGraph(body);
+            if (!cfg.IsReachable(block.Id))
+                continue;
+            uses ??= new DefUseIndex(body);
+            // Castclass accepts a null reference on a bypass edge as well as a
+            // successful type check. Trace paths still admitting an unchecked
+            // object, starting at its SSA definition (also on loop re-entry).
+            var unproven = new HashSet<int>();
+            var pending = new Stack<int>();
+            pending.Push(uses.GetDefinition(instance).BlockId);
+            while (pending.TryPop(out var id))
+            {
+                if (!unproven.Add(id))
+                    continue;
+                if (cfg.GetBlock(id).Terminator is IrConditionalBranch condition)
+                {
+                    var (compared, nullOnTrue) = MatchZeroComparison(condition.Condition, defs, constants);
+                    if ((id != block.Id || !matchWhenTrue) && !(compared == instance && nullOnTrue))
+                        pending.Push(condition.WhenTrue.Target);
+                    if ((id != block.Id || matchWhenTrue) && !(compared == instance && !nullOnTrue))
+                        pending.Push(condition.WhenFalse.Target);
+                }
+                else
+                    foreach (var edge in cfg.GetOutgoingEdges(id))
+                        pending.Push(edge.TargetBlockId);
+            }
+            dominators ??= DominatorTree.Compute(cfg);
+            var next = body.ValueCount;
+            var blocks = body.Blocks.ToBuilder();
+            var changed = false;
+            for (var i = 0; i < blocks.Count; i++)
+            {
+                var dominated = blocks[i];
+                if (!cfg.IsReachable(dominated.Id) || unproven.Contains(dominated.Id))
+                    continue;
+                var reuse = checkedValue.HasValue && dominators.StrictlyDominates(block.Id, dominated.Id);
+                var typed = reuse ? checkedValue.Value : new IrValue(next, instance.Type);
+                var instructions = dominated.Instructions.ToBuilder();
+                var replaced = false;
+                for (var j = 0; j < instructions.Count; j++)
+                {
+                    var instruction = instructions[j];
+                    if (
+                        instruction
+                            is not (IrLoad or IrStore or IrIndirectCall or IrDirectCall or IrNumeric)
+                                and not IrFieldLoad { FieldChain: [{ DeclaringType.FullName: "System.Delegate" }] }
+                        || !IrSemantics.GetOperands(instruction).Contains(instance)
+                    )
+                        continue;
+                    instructions[j] = IrSemantics.RewriteOperands(instruction, v => v == instance ? typed : v);
+                    replaced = true;
+                }
+                if (!replaced)
+                    continue;
+                changed = true;
+                if (!reuse)
+                {
+                    next++;
+                    instructions.Insert(0, new IrTypeCheck(branch.Address, IrTypeCheckKind.CastClass, instance, target, typed));
+                }
+                blocks[i] = dominated with { Instructions = instructions.ToImmutable() };
+            }
+            if (!changed)
+                continue;
+            return body with { Blocks = blocks.ToImmutable(), ValueCount = next };
+        }
+        return body;
     }
 
     private static IrMethodBody FoldAssignableTypeChecks(IrMethodBody body, ImmutableArray<ManagedValueType> types)
@@ -185,6 +312,87 @@ internal static class GuardAndHelperRewriter
         return changed ? body with { Blocks = blocks.ToImmutable() } : body;
     }
 
+    private static IrMethodBody SpecializeMetadataJoins(IrMethodBody body, Il2CppRuntimeLayout layout)
+    {
+        var cfg = new ControlFlowGraph(body);
+        var constants = ManagedTypePropagation.BuildConstantMap(body);
+        DefUseIndex defs = null;
+        foreach (var join in body.Blocks.Skip(1))
+        {
+            if (join.Parameters.IsEmpty || join.Instructions.Length is 0 or > 8 || join.Terminator is not (IrBranch or IrReturn))
+                continue;
+            var incoming = cfg.GetIncomingEdges(join.Id);
+            if (incoming.Length is < 2 or > 8 || incoming.Any(e => e.SourceBlockId == join.Id))
+                continue;
+            // LLVM can share the same metadata loader between switch arms. The
+            // runtime handle is constant on each edge, but has no single CLR type.
+            var consumesMetadata = false;
+            foreach (var load in join.Instructions.OfType<IrLoad>())
+            {
+                if (load.Access is not { MemoryIndex: 0, Offset: 0 } || load.Access.Width != layout.PointerSize)
+                    continue;
+                var index = join.Parameters.IndexOf(load.Pointer);
+                if (index < 0)
+                    continue;
+                if (incoming.All(e => constants.TryGetValue(e.Edge.Arguments[index].Id, out var bits) && layout.TryGetMetadataUsage(bits, out _)))
+                {
+                    consumesMetadata = true;
+                    break;
+                }
+            }
+            if (!consumesMetadata)
+                continue;
+            defs ??= new DefUseIndex(body);
+            if (
+                join
+                    .Parameters.Concat(join.Instructions.SelectMany(static i => IrSemantics.GetResults(i).AsEnumerable()))
+                    .Any(v => defs.GetUses(v).Any(use => use.BlockId != join.Id))
+            )
+                continue;
+            var blocks = body.Blocks.ToBuilder();
+            var nextBlock = body.Blocks.Max(static b => b.Id) + 1;
+            var nextValue = body.ValueCount;
+            foreach (var sourceId in incoming.Select(static e => e.SourceBlockId).Distinct())
+            {
+                var sourceIndex = cfg.GetBlockIndex(sourceId);
+                var source = blocks[sourceIndex];
+                IrEdge Clone(IrEdge edge)
+                {
+                    if (edge.Target != join.Id)
+                        return edge;
+                    var map = new Dictionary<int, IrValue>();
+                    for (var i = 0; i < join.Parameters.Length; i++)
+                        map[join.Parameters[i].Id] = edge.Arguments[i];
+                    IrValue Operand(IrValue v) => map.GetValueOrDefault(v.Id, v);
+                    IrValue Result(IrValue v) => map[v.Id] = new(nextValue++, v.Type);
+                    var id = nextBlock++;
+                    blocks.Add(
+                        new(
+                            id,
+                            [],
+                            [.. join.Instructions.Select(i => IrSemantics.RewriteResults(IrSemantics.RewriteOperands(i, Operand), Result))],
+                            IrSemantics.RewriteTerminator(join.Terminator, Operand)
+                        )
+                    );
+                    return new(id, []);
+                }
+                blocks[sourceIndex] = source with
+                {
+                    Terminator = source.Terminator switch
+                    {
+                        IrBranch b => b with { Edge = Clone(b.Edge) },
+                        IrConditionalBranch b => b with { WhenTrue = Clone(b.WhenTrue), WhenFalse = Clone(b.WhenFalse) },
+                        IrSwitch s => s with { Cases = [.. s.Cases.Select(Clone)], Default = Clone(s.Default) },
+                        _ => source.Terminator,
+                    },
+                };
+            }
+            blocks.RemoveAt(cfg.GetBlockIndex(join.Id));
+            return body with { Blocks = blocks.ToImmutable(), ValueCount = nextValue };
+        }
+        return body;
+    }
+
     private static IrMethodBody FoldLazyMetadataInitGuards(IrMethodBody body, IManagedFrontend frontend, Il2CppRuntimeLayout layout)
     {
         var cfg = new ControlFlowGraph(body);
@@ -202,6 +410,17 @@ internal static class GuardAndHelperRewriter
 
             var (testedValue, trueWhenZero) = MatchZeroComparison(condBranch.Condition, defs, constants);
 
+            var masked = false;
+            if (defs.GetValueOrDefault(testedValue.Id) is IrNumeric { Operation: IrNumericOperation.And, Inputs: [var left, var right] })
+            {
+                if (constants.GetValueOrDefault(right.Id) == 1)
+                    testedValue = left;
+                else if (constants.GetValueOrDefault(left.Id) == 1)
+                    testedValue = right;
+                else
+                    continue;
+                masked = true;
+            }
             if (
                 !defs.TryGetValue(testedValue.Id, out var loadInst)
                 || loadInst is not IrLoad { Access.Width: 1 or 4 } flagLoad
@@ -216,11 +435,28 @@ internal static class GuardAndHelperRewriter
             if (initEdge.Target == fastEdge.Target || initEdge.Target == block.Id)
                 continue;
 
-            if (cfg.GetPredecessorIds(initEdge.Target).Length != 1)
-                continue;
-
             var initBlock = modifiedBlocks[cfg.GetBlockIndex(initEdge.Target)];
-            if (!IsPureMetadataInitBlock(initBlock, flagAddress, frontend, hints, constants))
+            if (
+                masked
+                || cfg.GetPredecessorIds(initEdge.Target).Length != 1
+                || initBlock.Terminator is IrBranch next && next.Edge.Target != fastEdge.Target
+            )
+            {
+                if (
+                    flagLoad.Access is not { MemoryIndex: 0, Width: 1 }
+                    || !IsForwardedMetadataInit(cfg, initEdge, fastEdge, flagAddress, frontend, layout, constants)
+                )
+                    continue;
+            }
+            else if (
+                !IsPureMetadataInitBlock(block, initBlock, fastEdge, flagAddress, frontend, hints, constants)
+                && !(
+                    flagLoad.Access.Width == 1
+                    && layout.IsMappedDataAddress(flagAddress, 1)
+                    && !layout.TryGetMetadataUsage(flagAddress, out _)
+                    && HasLeadingMetadataInitPrefix(initBlock, flagAddress, frontend, layout, hints, constants)
+                )
+            )
                 continue;
 
             modifiedBlocks[bIdx] = block with { Terminator = new IrBranch(condBranch.Address, fastEdge) };
@@ -236,19 +472,91 @@ internal static class GuardAndHelperRewriter
         return updated;
     }
 
+    private static bool IsForwardedMetadataInit(
+        ControlFlowGraph cfg,
+        IrEdge edge,
+        IrEdge fast,
+        ulong flagAddress,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        Dictionary<int, ulong> constants
+    )
+    {
+        if (!layout.IsMappedDataAddress(flagAddress) || layout.TryGetMetadataUsage(flagAddress, out _))
+            return false;
+        var arguments = edge.Arguments;
+        var initialized = false;
+        var setFlag = false;
+        // Inlined guards may share the initialization call and flag store. Bind
+        // parameters on this edge before comparing the guard and continuation.
+        for (var depth = 0; depth < 3 && edge.Target != fast.Target; depth++)
+        {
+            var block = cfg.GetBlock(edge.Target);
+            if (block.Terminator is not IrBranch exit)
+                return false;
+            IrValue Bind(IrValue value)
+            {
+                var index = block.Parameters.IndexOf(value);
+                return index < 0 ? value : arguments[index];
+            }
+            foreach (var inst in block.Instructions)
+            {
+                switch (inst)
+                {
+                    case IrConstant:
+                        break;
+                    case IrDirectCall { Arguments: [var slot], Results.IsEmpty: true } call
+                        when !setFlag
+                            && constants.TryGetValue(Bind(slot).Id, out var address)
+                            && layout.TryGetMetadataUsage(address, out _)
+                            && frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
+                            && helper.Kind == RuntimeHelperKind.InitializeRuntimeMetadata:
+                        initialized = true;
+                        break;
+                    case IrStore { Access: { MemoryIndex: 0, Width: 1, Offset: 0 } } store
+                        when initialized
+                            && !setFlag
+                            && constants.TryGetValue(Bind(store.Pointer).Id, out var flag)
+                            && flag == flagAddress
+                            && constants.GetValueOrDefault(Bind(store.Value).Id) == 1:
+                        setFlag = true;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+            arguments = [.. exit.Edge.Arguments.Select(Bind)];
+            edge = exit.Edge;
+        }
+        if (!setFlag || edge.Target != fast.Target)
+            return false;
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            if (
+                arguments[i] != fast.Arguments[i]
+                && !(constants.TryGetValue(arguments[i].Id, out var a) && constants.TryGetValue(fast.Arguments[i].Id, out var b) && a == b)
+            )
+                return false;
+        }
+        return true;
+    }
+
     private static bool IsPureMetadataInitBlock(
+        IrBlock guardBlock,
         IrBlock initBlock,
+        IrEdge fastEdge,
         ulong flagAddress,
         IManagedFrontend frontend,
         in RuntimeHelperLayoutHints hints,
         Dictionary<int, ulong> constants
     )
     {
-        if (initBlock.Terminator is not IrBranch)
+        if (initBlock.Terminator is not IrBranch { Edge: var initExit })
             return false;
 
         var callsInitHelper = false;
         var setsFlag = false;
+        var reloadedValues = new Dictionary<int, IrInstruction>();
         foreach (var inst in initBlock.Instructions)
         {
             switch (inst)
@@ -273,14 +581,169 @@ internal static class GuardAndHelperRewriter
                     setsFlag = true;
                     continue;
 
+                case IrFieldLoad fieldLoad:
+                    reloadedValues[fieldLoad.Result.Id] = fieldLoad;
+                    continue;
+
+                case IrStaticFieldLoad staticLoad:
+                    reloadedValues[staticLoad.Result.Id] = staticLoad;
+                    continue;
+
+                case IrSlotLoad slotLoad:
+                    reloadedValues[slotLoad.Result.Id] = slotLoad;
+                    continue;
+
                 default:
                     return false;
             }
         }
-        return callsInitHelper || setsFlag;
+        if (!callsInitHelper && !setsFlag)
+            return false;
+
+        if (reloadedValues.Count > 0)
+        {
+            if (initExit.Target != fastEdge.Target || initExit.Arguments.Length != fastEdge.Arguments.Length)
+                return false;
+            foreach (var reloadedId in reloadedValues.Keys)
+            {
+                if (!initExit.Arguments.Any(a => a.Id == reloadedId))
+                    return false;
+            }
+            for (var i = 0; i < initExit.Arguments.Length; i++)
+            {
+                if (
+                    reloadedValues.TryGetValue(initExit.Arguments[i].Id, out var reload)
+                    && !MatchesGuardBlockValue(guardBlock, reload, fastEdge.Arguments[i])
+                )
+                    return false;
+            }
+        }
+
+        return true;
     }
 
-    private static IrMethodBody FoldExactTypeChecks(IrMethodBody body, Il2CppRuntimeLayout layout, ImmutableArray<ManagedValueType> types)
+    private static bool HasLeadingMetadataInitPrefix(
+        IrBlock initBlock,
+        ulong flagAddress,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        in RuntimeHelperLayoutHints hints,
+        Dictionary<int, ulong> constants
+    )
+    {
+        if (!initBlock.Parameters.IsEmpty)
+            return false;
+        var sawInitHelper = false;
+        foreach (var inst in initBlock.Instructions)
+        {
+            switch (inst)
+            {
+                case IrConstant:
+                case IrNumeric n when !IrSemantics.MayTrap(n):
+                    continue;
+
+                case IrLoad ld
+                    when TryGetConstantAddress(ld.Pointer, ld.Access.Offset, constants, out var ldAddr)
+                        && layout.IsMappedDataAddress(ldAddr, ld.Access.Width):
+                    continue;
+
+                case IrDirectCall call
+                    when frontend.TryIdentifyHelper(call.Target, hints, out var helper) && helper.Kind == RuntimeHelperKind.InitializeRuntimeMetadata:
+                    sawInitHelper = true;
+                    continue;
+
+                case IrStore { Access.Width: 1 } st
+                    when TryGetConstantAddress(st.Pointer, st.Access.Offset, constants, out var storeAddr)
+                        && storeAddr == flagAddress
+                        && constants.TryGetValue(st.Value.Id, out var storedVal)
+                        && storedVal == 1:
+                    return sawInitHelper;
+
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    private static bool MatchesGuardBlockValue(IrBlock guardBlock, IrInstruction reload, IrValue expected)
+    {
+        for (var i = guardBlock.Instructions.Length - 1; i >= 0; i--)
+        {
+            var inst = guardBlock.Instructions[i];
+            switch (reload)
+            {
+                case IrFieldLoad fl:
+                    if (inst is IrFieldStore fs)
+                    {
+                        if (fs.Instance == fl.Instance && fs.FieldChain.SequenceEqual(fl.FieldChain))
+                            return fs.Value == expected;
+                        if (HasDisjointFieldChain(fs.FieldChain, fl.FieldChain))
+                            continue;
+                    }
+                    if (inst is IrFieldLoad prevFl && prevFl.Instance == fl.Instance && prevFl.FieldChain.SequenceEqual(fl.FieldChain))
+                        return prevFl.Result == expected;
+                    if (inst is IrStaticFieldStore or IrSlotStore)
+                        continue;
+                    break;
+
+                case IrStaticFieldLoad sfl:
+                    if (inst is IrStaticFieldStore sfs)
+                    {
+                        if (sfs.FieldChain.SequenceEqual(sfl.FieldChain))
+                            return sfs.Value == expected;
+                        if (
+                            !Il2CppRuntimeLayout.TypesMatch(sfs.FieldChain[0].DeclaringType, sfl.FieldChain[0].DeclaringType)
+                            || HasDisjointFieldChain(sfs.FieldChain, sfl.FieldChain)
+                        )
+                            continue;
+                    }
+                    if (inst is IrStaticFieldLoad prevSfl && prevSfl.FieldChain.SequenceEqual(sfl.FieldChain))
+                        return prevSfl.Result == expected;
+                    if (inst is IrFieldStore or IrSlotStore)
+                        continue;
+                    break;
+
+                case IrSlotLoad sl:
+                    if (inst is IrSlotStore ss)
+                    {
+                        if (ss.SlotIndex == sl.SlotIndex)
+                            return ss.Value == expected;
+                        continue;
+                    }
+                    if (inst is IrSlotLoad prevSl && prevSl.SlotIndex == sl.SlotIndex)
+                        return prevSl.Result == expected;
+                    if (inst is IrFieldStore or IrStaticFieldStore)
+                        continue;
+                    break;
+            }
+            if (IrSemantics.HasSideEffects(inst))
+                return false;
+        }
+        return false;
+
+        static bool HasDisjointFieldChain(ImmutableArray<FieldInfo> left, ImmutableArray<FieldInfo> right)
+        {
+            var min = Math.Min(left.Length, right.Length);
+            for (var k = 0; k < min; k++)
+            {
+                if (left[k] == right[k])
+                    continue;
+                var declaring = left[k].DeclaringType;
+                if (declaring.IsGenericType)
+                    declaring = declaring.GetGenericTypeDefinition();
+                return (declaring.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.ExplicitLayout;
+            }
+            return false;
+        }
+    }
+
+    private static IrMethodBody FoldExactTypeChecks(
+        IrMethodBody body,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> types
+    )
     {
         var defs = BuildInstructionMap(body);
         var cfg = new ControlFlowGraph(body);
@@ -296,14 +759,63 @@ internal static class GuardAndHelperRewriter
                     is not IrNumeric { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual, Inputs: [var left, var right] } comparison
             )
                 continue;
-            if (!Match(left, right, out var instance, out var type) && !Match(right, left, out instance, out type))
-                continue;
             var failure = comparison.Operation == IrNumericOperation.Equal ? branch.WhenFalse : branch.WhenTrue;
             var success = comparison.Operation == IrNumericOperation.Equal ? branch.WhenTrue : branch.WhenFalse;
             if (
                 cfg.GetBlock(failure.Target)
                 is not { Instructions.IsEmpty: true, Terminator: IrThrowRuntimeException { Kind: RuntimeExceptionKind.InvalidCast } }
             )
+                continue;
+            // A preceding type check can prove both operands name the same class before
+            // the inlined unbox compares its immutable element_class pointers.
+            if (
+                defs.GetValueOrDefault(left.Id) is IrLoad lhs
+                && defs.GetValueOrDefault(right.Id) is IrLoad rhs
+                && IsPointerLoad(lhs, layout.HelperHints.ClassElementClassOffset)
+                && IsPointerLoad(rhs, layout.HelperHints.ClassElementClassOffset)
+                && GetType(types, lhs.Pointer) is { IsExactClassPointer: true, Type: { } lhsType }
+                && GetType(types, rhs.Pointer) is { IsExactClassPointer: true, Type: { } rhsType }
+                && Il2CppRuntimeLayout.TypesMatch(lhsType, rhsType)
+            )
+            {
+                blocks[i] = block with { Terminator = new IrBranch(branch.Address, success) };
+                changed = true;
+                continue;
+            }
+            // IL2CPP checks the two Il2CppClass::element_class pointers before
+            // unboxing a struct. CLR unbox checks the type and returns its byref.
+            var successIndex = cfg.GetBlockIndex(success.Target);
+            var continuation = blocks[successIndex];
+            if (cfg.GetIncomingEdges(success.Target).Length == 1 && successIndex != i)
+            {
+                var unboxIndex = -1;
+                for (var n = 0; n < continuation.Instructions.Length; n++)
+                {
+                    if (
+                        continuation.Instructions[n] is not IrDirectCall { Arguments: [var boxed], Results: [var result] } call
+                        || (CheckedUnbox(left, right, boxed) ?? CheckedUnbox(right, left, boxed)) is not { } unboxedType
+                        || !frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
+                        || helper.Kind != RuntimeHelperKind.ObjectUnbox
+                    )
+                        continue;
+                    // The check can throw before other loads or calls on the success edge.
+                    // Put the managed unbox at the guard, where the object already dominates.
+                    blocks[i] = block with
+                    {
+                        Instructions = block.Instructions.Add(new IrUnbox(branch.Address, unboxedType, boxed, false, result)),
+                        Terminator = new IrBranch(branch.Address, success),
+                    };
+                    unboxIndex = n;
+                    break;
+                }
+                if (unboxIndex >= 0)
+                {
+                    blocks[successIndex] = continuation with { Instructions = continuation.Instructions.RemoveAt(unboxIndex) };
+                    changed = true;
+                    continue;
+                }
+            }
+            if (!Match(left, right, out var instance, out var type) && !Match(right, left, out instance, out type))
                 continue;
             // Exact class equality is equivalent to castclass only for a sealed
             // reference type. Null bypasses are preserved by the surrounding CFG.
@@ -316,6 +828,31 @@ internal static class GuardAndHelperRewriter
             changed = true;
         }
         return changed ? body with { Blocks = [.. blocks], ValueCount = nextId } : body;
+
+        TypeInfo CheckedUnbox(IrValue expected, IrValue actual, IrValue boxed)
+        {
+            var offset = layout.HelperHints.ClassElementClassOffset;
+            if (
+                defs.GetValueOrDefault(expected.Id) is not IrLoad expectedElement
+                || defs.GetValueOrDefault(actual.Id) is not IrLoad actualElement
+                || !IsPointerLoad(expectedElement, offset)
+                || !IsPointerLoad(actualElement, offset)
+                || defs.GetValueOrDefault(actualElement.Pointer.Id) is not IrLoad objectClass
+                || !IsPointerLoad(objectClass, 0)
+                || objectClass.Pointer != boxed
+                || GetType(types, boxed).Kind != ManagedValueKind.ObjectReference
+                || GetType(types, expectedElement.Pointer) is not { IsExactClassPointer: true, Type: { } target }
+                || !target.IsValueType
+                || target.FullName == "System.Void"
+                || target.IsGenericParameter
+                || target.FullName == "System.Nullable`1"
+            )
+                return null;
+            return target;
+        }
+
+        bool IsPointerLoad(IrLoad load, int offset) =>
+            load.Access.MemoryIndex == 0 && load.Access.Offset == offset && load.Access.Width == layout.PointerSize;
 
         bool Match(IrValue exact, IrValue actual, out IrValue instance, out TypeInfo type)
         {
@@ -500,7 +1037,7 @@ internal static class GuardAndHelperRewriter
 
             var (testedValue, trueWhenZero) = MatchZeroComparison(condBranch.Condition, defs, constants);
 
-            if (!defs.TryGetValue(testedValue.Id, out var loadInst) || loadInst is not IrLoad cctorLoad)
+            if (!defs.TryGetValue(testedValue.Id, out var loadInst) || loadInst is not IrLoad { Access: { MemoryIndex: 0, Width: 4 } } cctorLoad)
                 continue;
 
             var loadAddr = AddressAnalysis.DecomposeMemoryAccess(cctorLoad.Access, cctorLoad.Pointer, defUse);
@@ -519,15 +1056,23 @@ internal static class GuardAndHelperRewriter
             if (slowEdge.Target == fastEdge.Target || slowEdge.Target == block.Id)
                 continue;
 
-            if (cfg.GetPredecessorIds(slowEdge.Target).Length != 1)
-                continue;
-
             var slowBlock = modifiedBlocks[cfg.GetBlockIndex(slowEdge.Target)];
-            if (!IsSingleClassInitBlock(slowBlock, targetType, frontend, hints, valueTypes))
-                continue;
-
-            var updatedInsts = block.Instructions.Add(new IrRuntimeClassInit(condBranch.Address, targetType));
-            modifiedBlocks[bIdx] = block with { Instructions = updatedInsts, Terminator = new IrBranch(condBranch.Address, fastEdge) };
+            if (IsSharedClassInitPath(slowBlock, slowEdge, fastEdge, klassVal, targetType, frontend, hints))
+            {
+                // The helper already handles initialized classes. Keep the shared
+                // call and its parameters, including those from other predecessors.
+                modifiedBlocks[bIdx] = block with
+                {
+                    Terminator = new IrBranch(condBranch.Address, slowEdge),
+                };
+            }
+            else
+            {
+                if (cfg.GetPredecessorIds(slowBlock.Id).Length != 1 || !IsSingleClassInitBlock(slowBlock, targetType, frontend, hints, valueTypes))
+                    continue;
+                var updatedInsts = block.Instructions.Add(new IrRuntimeClassInit(condBranch.Address, targetType));
+                modifiedBlocks[bIdx] = block with { Instructions = updatedInsts, Terminator = new IrBranch(condBranch.Address, fastEdge) };
+            }
             anyFolded = true;
         }
 
@@ -540,6 +1085,38 @@ internal static class GuardAndHelperRewriter
         return updated;
     }
 
+    private static bool IsSharedClassInitPath(
+        IrBlock slowBlock,
+        IrEdge slowEdge,
+        IrEdge fastEdge,
+        IrValue testedClass,
+        TypeInfo targetType,
+        IManagedFrontend frontend,
+        in RuntimeHelperLayoutHints hints
+    )
+    {
+        if (slowBlock.Terminator is not IrBranch { Edge: var exit } || exit.Target != fastEdge.Target)
+            return false;
+
+        IrValue Incoming(IrValue value)
+        {
+            var parameter = slowBlock.Parameters.IndexOf(value);
+            return parameter < 0 ? value : slowEdge.Arguments[parameter];
+        }
+        // A shared slow path receives a different tuple from each guard. Compare
+        // the values delivered to the join in this predecessor's SSA context.
+        if (!exit.Arguments.Select(Incoming).SequenceEqual(fastEdge.Arguments))
+            return false;
+        return slowBlock.Instructions switch
+        {
+            [IrDirectCall { Arguments: [var argument], Results.IsEmpty: true } call] => Incoming(argument) == testedClass
+                && frontend.TryIdentifyHelper(call.Target, hints, out var helper)
+                && helper.Kind == RuntimeHelperKind.RuntimeClassInit,
+            [IrRuntimeClassInit init] => ReferenceEquals(init.TargetType, targetType),
+            _ => false,
+        };
+    }
+
     private static bool IsSingleClassInitBlock(
         IrBlock slowBlock,
         TypeInfo expectedType,
@@ -550,7 +1127,6 @@ internal static class GuardAndHelperRewriter
     {
         if (slowBlock.Terminator is not IrBranch)
             return false;
-
         var sawClassInit = false;
         foreach (var inst in slowBlock.Instructions)
         {
@@ -565,7 +1141,7 @@ internal static class GuardAndHelperRewriter
                     when call.Arguments.Length == 1
                         && frontend.TryIdentifyHelper(call.Target, hints, out var helper)
                         && helper.Kind == RuntimeHelperKind.RuntimeClassInit
-                        && GetType(valueTypes, call.Arguments[0]) is { Kind: ManagedValueKind.ClassPointer, Type: { } argType }
+                        && GetType(valueTypes, call.Arguments[0]) is { IsExactClassPointer: true, Type: { } argType }
                         && Il2CppRuntimeLayout.TypesMatch(argType, expectedType):
                     sawClassInit = true;
                     continue;
@@ -585,8 +1161,12 @@ internal static class GuardAndHelperRewriter
     )
     {
         var nextId = Math.Max(body.ValueCount, ManagedTypePropagation.ComputeMaxValueId(body) + 1);
+        var cfg = new ControlFlowGraph(body);
+        var dominators = DominatorTree.Compute(cfg);
+        var defUse = new DefUseIndex(body);
         var defs = BuildInstructionMap(body);
         var constants = ManagedTypePropagation.BuildConstantMap(body);
+        var dominatedValueTypes = CollectDominatedBoxedValueTypes(cfg, defs, constants);
         var hints = layout.HelperHints;
         var ptrAlignLog2 = layout.PointerSize == 8 ? 3u : 2u;
         var replacements = new Dictionary<int, IrValue>();
@@ -614,7 +1194,8 @@ internal static class GuardAndHelperRewriter
                         : (IrValue?)null;
                     if (
                         flag is { } flagValue
-                        && defs.GetValueOrDefault(flagValue.Id) is IrLoad { Access: { Width: 1, Offset: var offset }, Pointer: var klass }
+                        && defs.GetValueOrDefault(flagValue.Id)
+                            is IrLoad { Access: { MemoryIndex: 0, Width: 1 or 2 or 4, Offset: var offset }, Pointer: var klass }
                         && offset == hints.ClassInitializedFlagOffset
                         && GetType(valueTypes, klass).Kind == ManagedValueKind.ClassPointer
                     )
@@ -627,47 +1208,103 @@ internal static class GuardAndHelperRewriter
                     }
                 }
 
-                if (inst is IrStorage { Operation: IrStorageOperation.MemoryFill } fill && fill.Arguments.Length == 3)
+                if (
+                    inst is IrLoad { Access: { MemoryIndex: 0, SignExtend: false } } methodMetaLoad
+                    && GetType(valueTypes, methodMetaLoad.Pointer) is { Kind: ManagedValueKind.MethodPointer, Method: { } knownMethod }
+                )
                 {
                     if (
-                        constants.TryGetValue(fill.Arguments[1].Id, out var fillByte)
-                        && fillByte == 0
-                        && constants.TryGetValue(fill.Arguments[2].Id, out var fillSize)
-                        && TryResolvePointedValueType(fill.Arguments[0], (int)fillSize, layout, valueTypes, out var zeroType)
+                        hints.MethodParametersCountOffset > 0
+                        && methodMetaLoad.Access.Offset == (uint)hints.MethodParametersCountOffset
+                        && methodMetaLoad.Access.Width == 1
+                        && knownMethod.DeclaredParameters.Count <= byte.MaxValue
                     )
                     {
-                        insts.Add(new IrInitValue(fill.Address, fill.Arguments[0], zeroType));
+                        insts.Add(new IrConstant(methodMetaLoad.Address, methodMetaLoad.Result, (ulong)knownMethod.DeclaredParameters.Count));
+                        changed = true;
+                        continue;
+                    }
+                    if (
+                        hints.MethodFlagsOffset > 0
+                        && methodMetaLoad.Access.Offset == (uint)hints.MethodFlagsOffset
+                        && methodMetaLoad.Access.Width is 1 or 2
+                    )
+                    {
+                        var rawFlags = (ulong)(ushort)knownMethod.Attributes;
+                        if (methodMetaLoad.Access.Width == 1)
+                            rawFlags &= 0xFF;
+                        insts.Add(new IrConstant(methodMetaLoad.Address, methodMetaLoad.Result, rawFlags));
                         changed = true;
                         continue;
                     }
                 }
 
-                if (inst is IrStorage { Operation: IrStorageOperation.MemoryCopy } bulkCopy && bulkCopy.Arguments.Length == 3)
+                if (inst is IrStorage { Operation: IrStorageOperation.MemoryFill, Index: 0 } fill && fill.Arguments.Length == 3)
                 {
                     if (
-                        constants.TryGetValue(bulkCopy.Arguments[2].Id, out var copyBytes)
-                        && TryEmitTypedMemoryCopy(
-                            bulkCopy.Address,
-                            bulkCopy.Arguments[0],
-                            bulkCopy.Arguments[1],
-                            (int)copyBytes,
-                            defs,
-                            layout,
-                            valueTypes,
-                            ref nextId,
-                            insts
-                        )
+                        TryEmitZeroRange(fill.Address, fill.Arguments, constants, defs, layout, valueTypes, ref nextId, insts)
+                        || TryEmitArrayClearOrFill(fill.Address, fill.Arguments, defs, constants, layout, valueTypes, ref nextId, insts)
                     )
                     {
                         changed = true;
                         continue;
                     }
+                }
+
+                if (
+                    inst is IrStorage { Operation: IrStorageOperation.MemoryCopy, Index: 0, SecondaryIndex: 0 } bulkCopy
+                    && bulkCopy.Arguments.Length == 3
+                    && TryEmitTypedMemoryCopy(bulkCopy.Address, bulkCopy.Arguments, constants, defs, layout, valueTypes, ref nextId, insts)
+                )
+                {
+                    changed = true;
+                    continue;
                 }
 
                 if (inst is not IrDirectCall call || !call.Target.ManagedMethods.IsEmpty)
                 {
                     insts.Add(inst);
                     continue;
+                }
+
+                if (
+                    frontend.TryResolveExceptionFactory(
+                        call,
+                        hints,
+                        v => constants.TryGetValue(v.Id, out var c) ? c : null,
+                        v =>
+                            defs.GetValueOrDefault(v.Id) is IrLoad { Access: { MemoryIndex: 0, Width: var w } } ld
+                            && w == layout.PointerSize
+                            && TryGetConstantAddress(ld.Pointer, ld.Access.Offset, constants, out var va)
+                                ? va
+                                : null,
+                        out var exType,
+                        out var exMessage,
+                        out var hasExMessage
+                    )
+                )
+                {
+                    var ctor = exType.DeclaredConstructors.FirstOrDefault(c =>
+                        !c.IsStatic
+                        && (
+                            hasExMessage
+                                ? c.DeclaredParameters.Count == 1 && c.DeclaredParameters[0].ParameterType.FullName == "System.String"
+                                : c.DeclaredParameters.Count == 0
+                        )
+                    );
+                    if (ctor is not null)
+                    {
+                        ImmutableArray<IrValue> ctorArgs = [];
+                        if (hasExMessage)
+                        {
+                            var msgVal = new IrValue(nextId++, call.Results[0].Type);
+                            insts.Add(new IrStringLiteral(call.Address, exMessage, msgVal));
+                            ctorArgs = [msgVal];
+                        }
+                        insts.Add(new IrNewObject(call.Address, exType, ctor, ctorArgs, call.Results[0]));
+                        changed = true;
+                        continue;
+                    }
                 }
 
                 if (!frontend.TryIdentifyHelper(call.Target, hints, out var helper))
@@ -709,9 +1346,35 @@ internal static class GuardAndHelperRewriter
                         break;
 
                     case RuntimeHelperKind.CompareExchange when call.Arguments.Length == 3 && call.Results.Length == 1:
+                        var location = GetType(valueTypes, call.Arguments[0]);
+                        ImmutableArray<FieldInfo> exchangeField = [];
+                        var exchangedType = location.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress ? location.Type : null;
                         if (
-                            GetType(valueTypes, call.Arguments[0])
-                                is { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: { } exchangedType }
+                            location.Kind == ManagedValueKind.StaticFieldsPointer
+                            && layout.TryResolveStaticFieldChain(location.Type, 0, 4, null, out var firstField, location.Flag)
+                            && firstField.All(static f => !Il2CppRuntimeLayout.IsExplicitLayout(f.DeclaringType))
+                            && call.Arguments.Skip(1)
+                                .All(arg =>
+                                    GetType(valueTypes, arg) switch
+                                    {
+                                        { Kind: ManagedValueKind.ZeroConstant } => true,
+                                        { Kind: ManagedValueKind.Null } => !firstField[^1].FieldType.IsValueType,
+                                        { Kind: ManagedValueKind.ObjectReference, Type: var reference } => !firstField[^1].FieldType.IsValueType
+                                            && ManagedValueType.IsAssignableToClassOrInterface(reference, firstField[^1].FieldType),
+                                        { Kind: ManagedValueKind.Scalar, Type: var scalar } => Il2CppRuntimeLayout.TypesMatch(
+                                            scalar,
+                                            firstField[^1].FieldType
+                                        ),
+                                        _ => false,
+                                    }
+                                )
+                        )
+                        {
+                            exchangedType = firstField[^1].FieldType;
+                            exchangeField = firstField;
+                        }
+                        if (
+                            exchangedType is not null
                             && layout.GetValueStorageSize(exchangedType) == 4
                             && (!exchangedType.IsValueType || exchangedType.FullName is "System.Int32" or "System.IntPtr")
                             && layout.TypeModel.TypesByFullName.TryGetValue("System.Threading.Interlocked", out var interlockedType)
@@ -751,13 +1414,20 @@ internal static class GuardAndHelperRewriter
                                 exchange = genericExchange.MakeGenericMethod(exchangedType);
                             if (exchange is not null)
                             {
+                                var arguments = call.Arguments;
+                                if (!exchangeField.IsEmpty)
+                                {
+                                    var fieldAddress = new IrValue(nextId++, arguments[0].Type);
+                                    insts.Add(new IrStaticFieldAddress(call.Address, exchangeField, fieldAddress));
+                                    arguments = arguments.SetItem(0, fieldAddress);
+                                }
                                 insts.Add(
                                     new IrManagedCall(
                                         call.Address,
                                         IrManagedCallKind.Static,
                                         exchange,
                                         null,
-                                        call.Arguments,
+                                        arguments,
                                         call.Results[0],
                                         call.IsTailCall
                                     )
@@ -841,9 +1511,46 @@ internal static class GuardAndHelperRewriter
                         break;
 
                     case RuntimeHelperKind.SZArrayNew when call.Arguments.Length == 2 && call.Results.Length == 1:
-                        if (GetType(valueTypes, call.Arguments[0]) is { Kind: ManagedValueKind.ClassPointer, Type: { IsArray: true } szArrType })
+                        if (
+                            GetType(valueTypes, call.Arguments[0]) is { Kind: ManagedValueKind.ClassPointer, Type: { IsArray: true } szArrType }
+                            && szArrType.GetArrayRank() == 1
+                        )
                         {
                             insts.Add(new IrNewArray(call.Address, szArrType, [call.Arguments[1]], call.Results[0]));
+                            changed = true;
+                            continue;
+                        }
+                        break;
+
+                    case RuntimeHelperKind.ArrayNewFull when layout.PointerSize == 4 && call.Results.Length == 1:
+                        if (
+                            (
+                                call.Arguments.Length == 2
+                                || (
+                                    call.Arguments.Length == 3 && constants.TryGetValue(call.Arguments[2].Id, out var lowerBounds) && lowerBounds == 0
+                                )
+                            )
+                            && GetType(valueTypes, call.Arguments[0]) is { IsExactClassPointer: true, Type: { IsArray: true } arrayType }
+                            && arrayType.GetArrayRank() is > 0 and <= 32
+                        )
+                        {
+                            // il2cpp_array_new_full takes a native-size length for each
+                            // dimension. Its two-argument wrapper supplies null lower bounds.
+                            var lengths = ImmutableArray.CreateBuilder<IrValue>(arrayType.GetArrayRank());
+                            for (var dimension = 0; dimension < lengths.Capacity; dimension++)
+                            {
+                                var length = new IrValue(nextId++, IrType.Int32);
+                                insts.Add(
+                                    new IrLoad(
+                                        call.Address,
+                                        new(0, (uint)(dimension * layout.PointerSize), 2, layout.PointerSize, false),
+                                        call.Arguments[1],
+                                        length
+                                    )
+                                );
+                                lengths.Add(length);
+                            }
+                            insts.Add(new IrNewArray(call.Address, arrayType, lengths.MoveToImmutable(), call.Results[0]));
                             changed = true;
                             continue;
                         }
@@ -876,12 +1583,13 @@ internal static class GuardAndHelperRewriter
                         break;
 
                     case RuntimeHelperKind.ObjectUnbox when call.Arguments.Length == 1 && call.Results.Length == 1:
-                        if (
-                            GetType(valueTypes, call.Arguments[0]) is
-                            { Kind: ManagedValueKind.ObjectReference, Type: { IsValueType: true } unboxType }
-                        )
+                        var unboxCandidate = GetType(valueTypes, call.Arguments[0])
+                            is { Kind: ManagedValueKind.ObjectReference, Type: { IsValueType: true } ut }
+                            ? ut
+                            : ResolveDominatedBoxedValueType(block.Id, call.Arguments[0], dominators, defs, dominatedValueTypes);
+                        if (unboxCandidate is not null)
                         {
-                            insts.Add(new IrUnbox(call.Address, unboxType, call.Arguments[0], UnboxAny: false, call.Results[0]));
+                            insts.Add(new IrUnbox(call.Address, unboxCandidate, call.Arguments[0], UnboxAny: false, call.Results[0]));
                             changed = true;
                             continue;
                         }
@@ -1001,34 +1709,40 @@ internal static class GuardAndHelperRewriter
                         break;
 
                     case RuntimeHelperKind.MemoryZero when call.Arguments.Length == 3:
-                        if (
-                            constants.TryGetValue(call.Arguments[1].Id, out var mzVal)
-                            && mzVal == 0
-                            && constants.TryGetValue(call.Arguments[2].Id, out var mzSize)
-                            && TryResolvePointedValueType(call.Arguments[0], (int)mzSize, layout, valueTypes, out var mzType)
-                        )
+                        if (TryEmitZeroRange(call.Address, call.Arguments, constants, defs, layout, valueTypes, ref nextId, insts))
                         {
-                            insts.Add(new IrInitValue(call.Address, call.Arguments[0], mzType));
                             if (call.Results.Length == 1)
                                 replacements[call.Results[0].Id] = call.Arguments[0];
                             changed = true;
                             continue;
                         }
+                        if (TryEmitArrayClearOrFill(call.Address, call.Arguments, defs, constants, layout, valueTypes, ref nextId, insts))
+                        {
+                            if (call.Results.Length == 1)
+                                replacements[call.Results[0].Id] = call.Arguments[0];
+                            changed = true;
+                            continue;
+                        }
+                        if (call.Results.Length == 1 && call.Results[0].Type == call.Arguments[0].Type && !defUse.GetUses(call.Results[0]).IsEmpty)
+                        {
+                            replacements[call.Results[0].Id] = call.Arguments[0];
+                            changed = true;
+                        }
                         break;
 
+                    case RuntimeHelperKind.MemoryMove when call.Arguments.Length == 3 && call.Results.All(r => defUse.GetUses(r).IsEmpty):
                     case RuntimeHelperKind.MemoryCopy when call.Arguments.Length == 3:
                         if (
-                            constants.TryGetValue(call.Arguments[2].Id, out var mcSize)
-                            && TryEmitTypedMemoryCopy(
+                            TryEmitTypedMemoryCopy(
                                 call.Address,
-                                call.Arguments[0],
-                                call.Arguments[1],
-                                (int)mcSize,
+                                call.Arguments,
+                                constants,
                                 defs,
                                 layout,
                                 valueTypes,
                                 ref nextId,
-                                insts
+                                insts,
+                                helper.Kind == RuntimeHelperKind.MemoryMove
                             )
                         )
                         {
@@ -1037,9 +1751,42 @@ internal static class GuardAndHelperRewriter
                             changed = true;
                             continue;
                         }
+                        if (call.Results.Length == 1 && call.Results[0].Type == call.Arguments[0].Type && !defUse.GetUses(call.Results[0]).IsEmpty)
+                        {
+                            replacements[call.Results[0].Id] = call.Arguments[0];
+                            changed = true;
+                        }
                         break;
 
-                    case RuntimeHelperKind.RaiseException when call.Arguments.Length >= 1 && block.Terminator is IrTrap:
+                    case RuntimeHelperKind.RaiseProfileException when call.Arguments is [var metadata] && block.Terminator is IrTrap:
+                        if (
+                            GetType(valueTypes, metadata)
+                                is not {
+                                    Kind: ManagedValueKind.MethodPointer,
+                                    Method: { IsGenericMethod: false, DeclaringType.IsGenericType: false } named
+                                }
+                            || named.DeclaringType.ContainsGenericParameters
+                            || !layout.TypeModel.TypesByFullName.TryGetValue("System.NotSupportedException", out var exception)
+                            || exception.Assembly != layout.SystemObjectType.Assembly
+                            || exception.DeclaredConstructors.FirstOrDefault(static c =>
+                                c.IsPublic && !c.IsStatic && c.DeclaredParameters is [{ ParameterType.FullName: "System.String" }]
+                            )
+                                is not { } exceptionCtor
+                        )
+                            break;
+                        var message = new IrValue(nextId++, metadata.Type);
+                        var thrown = new IrValue(nextId++, metadata.Type);
+                        insts.Add(new IrStringLiteral(call.Address, named.DeclaringType.FullName + "::" + named.Name, message));
+                        insts.Add(new IrNewObject(call.Address, exception, exceptionCtor, [message], thrown));
+                        newTerminator = new IrThrow(call.Address, thrown);
+                        terminatedByThrow = true;
+                        changed = true;
+                        break;
+
+                    case RuntimeHelperKind.RaiseException
+                        when call.Arguments.Length >= 1
+                            && block.Terminator is IrTrap
+                            && GetType(valueTypes, call.Arguments[0]).Kind != ManagedValueKind.MethodPointer:
                         newTerminator = new IrThrow(call.Address, call.Arguments[0]);
                         terminatedByThrow = true;
                         changed = true;
@@ -1138,24 +1885,41 @@ internal static class GuardAndHelperRewriter
 
     private static bool TryEmitTypedMemoryCopy(
         ulong address,
-        IrValue dstPtr,
-        IrValue srcPtr,
-        int copyBytes,
+        ImmutableArray<IrValue> arguments,
+        Dictionary<int, ulong> constants,
         Dictionary<int, IrInstruction> defs,
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> valueTypes,
         ref int nextId,
-        ImmutableArray<IrInstruction>.Builder insts
+        ImmutableArray<IrInstruction>.Builder insts,
+        bool requireMatchingTypes = false
     )
     {
-        if (
-            !TryResolvePointedValueType(dstPtr, copyBytes, layout, valueTypes, out var valType)
-            && !TryResolvePointedValueType(srcPtr, copyBytes, layout, valueTypes, out valType)
-        )
+        var dstPtr = arguments[0];
+        var srcPtr = arguments[1];
+        TypeInfo valType;
+        if (constants.TryGetValue(arguments[2].Id, out var bytes))
         {
-            return false;
+            if (bytes is 0 or > int.MaxValue)
+                return false;
+            var hasDestination = TryResolvePointedValueType(dstPtr, (int)bytes, layout, valueTypes, out var destType);
+            var hasSource = TryResolvePointedValueType(srcPtr, (int)bytes, layout, valueTypes, out var sourceType);
+            valType = destType ?? sourceType;
+            if (valType is null || requireMatchingTypes && (!hasDestination || !hasSource || destType != sourceType))
+                return false;
         }
-
+        else
+        {
+            valType = RuntimeStorageType(arguments[2], defs, valueTypes, layout);
+            if (
+                valType is null
+                || GetType(valueTypes, dstPtr) is not { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: var dstType }
+                || GetType(valueTypes, srcPtr) is not { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: var srcType }
+                || dstType != valType
+                || srcType != valType
+            )
+                return false;
+        }
         var tempVal = new IrValue(nextId++, ValueLoadIrType(valType, layout.PointerSize));
         if (
             defs.TryGetValue(srcPtr.Id, out var srcDef)
@@ -1174,6 +1938,67 @@ internal static class GuardAndHelperRewriter
             insts.Add(new IrSlotStore(address, dstSlot.SlotIndex, valType, tempVal));
         else
             insts.Add(new IrIndirectStore(address, dstPtr, valType, tempVal));
+        return true;
+    }
+
+    // Fully shared IL2CPP code loads the storage size from the actual class.
+    // Keep the type parameter itself so the exported IL works at every instantiation.
+    private static TypeInfo RuntimeStorageType(
+        IrValue size,
+        Dictionary<int, IrInstruction> defs,
+        ImmutableArray<ManagedValueType> types,
+        Il2CppRuntimeLayout layout
+    ) =>
+        defs.GetValueOrDefault(size.Id) is IrLoad { Access: { MemoryIndex: 0, Width: 4, Offset: var offset }, Pointer: var klass }
+        && offset == layout.ClassStackSlotSizeOffset
+        && GetType(types, klass) is { IsExactClassPointer: true, Type: var type }
+            ? type
+            : null;
+
+    private static bool TryEmitZeroRange(
+        ulong address,
+        ImmutableArray<IrValue> arguments,
+        Dictionary<int, ulong> constants,
+        Dictionary<int, IrInstruction> defs,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> types,
+        ref int nextId,
+        ImmutableArray<IrInstruction>.Builder instructions
+    )
+    {
+        if (!constants.TryGetValue(arguments[1].Id, out var fill) || (byte)fill != 0)
+            return false;
+        var destination = arguments[0];
+        if (!constants.TryGetValue(arguments[2].Id, out var byteCount))
+        {
+            var type = RuntimeStorageType(arguments[2], defs, types, layout);
+            if (
+                type is null
+                || GetType(types, destination) is not { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: var pointed }
+                || type != pointed
+            )
+                return false;
+            instructions.Add(new IrInitValue(address, destination, type));
+            return true;
+        }
+        if (byteCount is 0 or > int.MaxValue)
+            return false;
+        var size = (int)byteCount;
+        if (TryResolvePointedValueType(destination, size, layout, types, out var valueType))
+        {
+            instructions.Add(new IrInitValue(address, destination, valueType));
+            return true;
+        }
+        if (
+            defs.GetValueOrDefault(destination.Id) is not IrFieldAddress { Instance: var receiver, FieldChain: [var start] }
+            || GetType(types, receiver) is not { Kind: ManagedValueKind.ObjectReference, Type: { IsValueType: false } owner }
+            || !layout.TryResolveCoveredFields(owner, false, false, start.Offset, size, out var fields)
+            || fields[0].Chain[0] != start
+            || fields.Sum(f => layout.GetValueStorageSize(f.FieldType)) != size
+            || fields.Any(static f => f.Chain.Any(static field => Il2CppRuntimeLayout.IsExplicitLayout(field.DeclaringType)))
+        )
+            return false;
+        MemoryAndCallRecoverer.EmitZeroFieldStores(address, receiver, null, false, fields, layout, ref nextId, instructions);
         return true;
     }
 
@@ -1250,6 +2075,458 @@ internal static class GuardAndHelperRewriter
             blocks.Add(block with { Instructions = insts.ToImmutable(), Terminator = IrSemantics.RewriteTerminator(block.Terminator, Map) });
         }
         return body with { Blocks = blocks.ToImmutable() };
+    }
+
+    private static List<(int EntryBlockId, int ValueId, TypeInfo ValueType)> CollectDominatedBoxedValueTypes(
+        ControlFlowGraph cfg,
+        Dictionary<int, IrInstruction> defs,
+        Dictionary<int, ulong> constants
+    )
+    {
+        var result = new List<(int, int, TypeInfo)>();
+        foreach (var block in cfg.Blocks)
+        {
+            if (!cfg.IsReachable(block.Id) || block.Terminator is not IrConditionalBranch branch)
+                continue;
+            var (compared, trueWhenZero) = MatchZeroComparison(branch.Condition, defs, constants);
+            if (
+                defs.GetValueOrDefault(compared.Id) is IrNumeric
+                {
+                    Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual,
+                    Inputs: [var left, var right]
+                } cmp
+            )
+            {
+                var equalOnTrue = (cmp.Operation == IrNumericOperation.Equal) != trueWhenZero;
+                var provenEdge = equalOnTrue ? branch.WhenTrue : branch.WhenFalse;
+                if (provenEdge.Target != cfg.EntryBlock.Id && cfg.GetIncomingEdges(provenEdge.Target).Length == 1)
+                {
+                    if (
+                        (
+                            TryMatchExactTypeEquality(left, right, defs, out var recv, out var vt)
+                            || TryMatchExactTypeEquality(right, left, defs, out recv, out vt)
+                        ) && vt.IsValueType
+                    )
+                        result.Add((provenEdge.Target, recv.Id, vt));
+                }
+            }
+            else if (
+                defs.GetValueOrDefault(compared.Id) is IrTypeCheck
+                {
+                    Kind: IrTypeCheckKind.IsInst,
+                    Object: var tcObj,
+                    TargetType: { IsValueType: true } tcType
+                }
+            )
+            {
+                var provenEdge = trueWhenZero ? branch.WhenFalse : branch.WhenTrue;
+                if (provenEdge.Target != cfg.EntryBlock.Id && cfg.GetIncomingEdges(provenEdge.Target).Length == 1)
+                    result.Add((provenEdge.Target, tcObj.Id, tcType));
+            }
+        }
+        return result;
+    }
+
+    private static bool TryMatchExactTypeEquality(
+        IrValue getTypeCandidate,
+        IrValue tokenCandidate,
+        Dictionary<int, IrInstruction> defs,
+        out IrValue receiver,
+        out TypeInfo type
+    )
+    {
+        receiver = default;
+        type = null;
+        if (
+            defs.GetValueOrDefault(getTypeCandidate.Id)
+                is IrManagedCall { Method: { Name: "GetType", DeclaringType.FullName: "System.Object" }, Receiver: { } recv, Arguments.IsEmpty: true }
+            && defs.GetValueOrDefault(tokenCandidate.Id) is IrTypeToken { AsSystemType: true, TargetType: var target }
+        )
+        {
+            receiver = recv;
+            type = target;
+            return true;
+        }
+        return false;
+    }
+
+    private static TypeInfo ResolveDominatedBoxedValueType(
+        int blockId,
+        IrValue boxedObject,
+        DominatorTree dominators,
+        Dictionary<int, IrInstruction> defs,
+        List<(int EntryBlockId, int ValueId, TypeInfo ValueType)> dominatedValueTypes
+    )
+    {
+        if (defs.GetValueOrDefault(boxedObject.Id) is IrTypeCheck { TargetType: { IsValueType: true } checkedType })
+            return checkedType;
+        foreach (var (entry, valId, vt) in dominatedValueTypes)
+        {
+            if (valId == boxedObject.Id && dominators.Dominates(entry, blockId))
+                return vt;
+        }
+        return null;
+    }
+
+    private static bool TryEmitArrayClearOrFill(
+        ulong address,
+        ImmutableArray<IrValue> arguments,
+        Dictionary<int, IrInstruction> defs,
+        Dictionary<int, ulong> constants,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> valueTypes,
+        ref int nextId,
+        ImmutableArray<IrInstruction>.Builder insts
+    )
+    {
+        var constantFill = constants.TryGetValue(arguments[1].Id, out var fillBits);
+        var fillByte = (byte)fillBits;
+        var isZeroFill = constantFill && fillByte == 0;
+        if (
+            defs.GetValueOrDefault(arguments[0].Id) is not IrArrayElementAddress { Array: var arr, Index: var startIndex, ElementType: var elemType }
+            || elemType.IsGenericParameter
+            || (
+                !isZeroFill
+                && elemType.FullName is not ("System.Byte" or "System.SByte")
+                && !(elemType.FullName == "System.Boolean" && constantFill && fillByte == 1)
+            )
+            || GetType(valueTypes, arr) is not { Kind: ManagedValueKind.ObjectReference, Type: { IsArray: true } arrType }
+            || arrType.GetArrayRank() != 1
+        )
+            return false;
+
+        var stride = layout.GetArrayElementStride(elemType);
+        if (stride <= 0)
+            return false;
+
+        IrValue? elementCount = null;
+        var byteLength = arguments[2];
+        if (stride == 1 && byteLength.Type == IrType.Int32)
+        {
+            elementCount = byteLength;
+        }
+        else if (constants.TryGetValue(byteLength.Id, out var constBytes) && constBytes <= int.MaxValue && constBytes % (ulong)stride == 0)
+        {
+            var countVal = new IrValue(nextId++, IrType.Int32);
+            insts.Add(new IrConstant(address, countVal, constBytes / (ulong)stride));
+            elementCount = countVal;
+        }
+        else if (
+            defs.GetValueOrDefault(byteLength.Id) is IrNumeric { Operation: IrNumericOperation.ShiftLeft, Inputs: [var shVal, var shAmt] }
+            && shVal.Type == IrType.Int32
+            && constants.TryGetValue(shAmt.Id, out var shBits)
+            && shBits is > 0 and <= 4
+            && (1 << (int)shBits) == stride
+        )
+        {
+            elementCount = shVal;
+        }
+        else if (
+            defs.GetValueOrDefault(byteLength.Id) is IrNumeric { Operation: IrNumericOperation.Multiply, Inputs: [var mulL, var mulR] }
+            && mulL.Type == IrType.Int32
+        )
+        {
+            if (constants.TryGetValue(mulR.Id, out var mr) && mr == (ulong)stride)
+                elementCount = mulL;
+            else if (constants.TryGetValue(mulL.Id, out var ml) && ml == (ulong)stride)
+                elementCount = mulR;
+        }
+
+        if (elementCount is not { } count || !layout.TypeModel.TypesByFullName.TryGetValue("System.Array", out var systemArray))
+            return false;
+
+        if (isZeroFill)
+        {
+            if (
+                systemArray.DeclaredMethods.FirstOrDefault(static m =>
+                    m.Name == "Clear"
+                    && m.IsStatic
+                    && !m.IsGenericMethod
+                    && m.DeclaredParameters.Count == 3
+                    && m.DeclaredParameters[0].ParameterType.FullName == "System.Array"
+                    && m.DeclaredParameters[1].ParameterType.FullName == "System.Int32"
+                    && m.DeclaredParameters[2].ParameterType.FullName == "System.Int32"
+                )
+                is not { } clearMethod
+            )
+                return false;
+
+            insts.Add(new IrManagedCall(address, IrManagedCallKind.Static, clearMethod, null, [arr, startIndex, count], null, false));
+            return true;
+        }
+
+        if (
+            systemArray.DeclaredMethods.FirstOrDefault(static m =>
+                m.Name == "Fill"
+                && m.IsStatic
+                && m.IsGenericMethodDefinition
+                && m.GetGenericArguments().Length == 1
+                && m.DeclaredParameters.Count == 4
+                && m.DeclaredParameters[2].ParameterType.FullName == "System.Int32"
+                && m.DeclaredParameters[3].ParameterType.FullName == "System.Int32"
+            )
+            is not { } openFill
+        )
+            return false;
+
+        var fillValue = arguments[1];
+        if (elemType.FullName == "System.Boolean")
+        {
+            fillValue = new IrValue(nextId++, IrType.Int32);
+            insts.Add(new IrConstant(address, fillValue, 1));
+        }
+        else if (elemType.FullName == "System.Byte")
+        {
+            var mask = new IrValue(nextId++, IrType.Int32);
+            var masked = new IrValue(nextId++, IrType.Int32);
+            insts.Add(new IrConstant(address, mask, 0xFF));
+            insts.Add(new IrNumeric(address, IrNumericOperation.And, [fillValue, mask], masked));
+            fillValue = masked;
+        }
+        else
+        {
+            var signedByte = new IrValue(nextId++, IrType.Int32);
+            insts.Add(new IrNumeric(address, IrNumericOperation.SignExtend8, [fillValue], signedByte));
+            fillValue = signedByte;
+        }
+
+        var closedFill = openFill.MakeGenericMethod([elemType]);
+        insts.Add(new IrManagedCall(address, IrManagedCallKind.Static, closedFill, null, [arr, fillValue, startIndex, count], null, false));
+        return true;
+    }
+
+    internal static IrMethodBody RecoverArrayElementTypeTest(
+        IrMethodBody body,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> types
+    )
+    {
+        // A covariant array's element_class is a runtime type. Preserve the type
+        // test even when control flow separates it from a subsequent array store.
+        foreach (var block in body.Blocks)
+        {
+            if (block.Terminator is not IrConditionalBranch branch)
+                continue;
+            for (var i = 2; i < block.Instructions.Length; i++)
+            {
+                if (
+                    block.Instructions[i]
+                        is not IrDirectCall { Target.ManagedMethods.IsEmpty: true, Arguments: [var value, var element], Results: [var tested] } call
+                    || branch.Condition != tested
+                    || GetType(types, value).Kind != ManagedValueKind.ObjectReference
+                    || block.Instructions[i - 1]
+                        is not IrLoad { Access: { MemoryIndex: 0, Width: var ew }, Result: var actualElement, Pointer: var klass } elementLoad
+                    || actualElement != element
+                    || ew != layout.PointerSize
+                    || elementLoad.Access.Offset != layout.HelperHints.ClassElementClassOffset
+                    || block.Instructions[i - 2]
+                        is not IrLoad { Access: { MemoryIndex: 0, Width: var kw, Offset: 0 }, Result: var actualClass, Pointer: var array } header
+                    || actualClass != klass
+                    || kw != layout.PointerSize
+                    || GetType(types, array) is not { Kind: ManagedValueKind.ObjectReference, Type.IsArray: true }
+                    || !frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
+                    || helper.Kind != RuntimeHelperKind.IsInst
+                )
+                    continue;
+                var defs = new DefUseIndex(body);
+                if (defs.GetUses(klass).Length != 1 || defs.GetUses(element).Length != 1 || defs.GetUses(tested).Length != 1)
+                    continue;
+                var objectType = layout.SystemObjectType;
+                var type = layout.SystemTypeType;
+                var getType = objectType.DeclaredMethods.FirstOrDefault(m =>
+                    m.Name == "GetType" && m.IsPublic && !m.IsStatic && m.DeclaredParameters.Count == 0 && m.ReturnType == type
+                );
+                var getElement = type?.DeclaredMethods.FirstOrDefault(m =>
+                    m.Name == "GetElementType" && m.IsPublic && m.IsVirtual && m.DeclaredParameters.Count == 0 && m.ReturnType == type
+                );
+                var isInstance = type?.DeclaredMethods.FirstOrDefault(m =>
+                    m.Name == "IsInstanceOfType"
+                    && m.IsPublic
+                    && !m.IsStatic
+                    && m.DeclaredParameters is [{ ParameterType: var parameter }]
+                    && parameter == objectType
+                    && m.ReturnType == layout.SystemBooleanType
+                );
+                if (getType is null || getElement is null || isInstance is null)
+                    continue;
+                var instructions = block
+                    .Instructions.SetItem(i - 2, new IrManagedCall(header.Address, IrManagedCallKind.Virtual, getType, array, [], klass, false))
+                    .SetItem(i - 1, new IrManagedCall(elementLoad.Address, IrManagedCallKind.Virtual, getElement, klass, [], element, false))
+                    .SetItem(i, new IrManagedCall(call.Address, IrManagedCallKind.Virtual, isInstance, element, [value], tested, false));
+                return body with { Blocks = body.Blocks.Replace(block, block with { Instructions = instructions }) };
+            }
+        }
+        return body;
+    }
+
+    private static IrMethodBody FoldInlinedArrayStoreChecks(
+        IrMethodBody body,
+        IManagedFrontend frontend,
+        Il2CppRuntimeLayout layout,
+        ImmutableArray<ManagedValueType> types
+    )
+    {
+        var hints = layout.HelperHints;
+        if (hints.ClassElementClassOffset < 0)
+            return body;
+
+        var cfg = new ControlFlowGraph(body);
+        var defUse = new DefUseIndex(body);
+        var defs = BuildInstructionMap(body);
+        var constants = ManagedTypePropagation.BuildConstantMap(body);
+        var blocks = body.Blocks.ToArray();
+        var anyFolded = false;
+
+        for (var bIdx = 0; bIdx < blocks.Length; bIdx++)
+        {
+            var checkBlock = blocks[bIdx];
+            if (!cfg.IsReachable(checkBlock.Id) || checkBlock.Terminator is not IrConditionalBranch checkBranch)
+                continue;
+
+            var (tested, trueWhenZero) = MatchZeroComparison(checkBranch.Condition, defs, constants);
+            if (
+                defs.GetValueOrDefault(tested.Id)
+                    is not IrDirectCall { Arguments: [var storedValue, var elemKlass], Results: [var isInstRes] } isInstCall
+                || isInstRes != tested
+                || !isInstCall.Target.ManagedMethods.IsEmpty
+                || !frontend.TryIdentifyHelper(isInstCall.Target, hints, out var helper)
+                || helper.Kind != RuntimeHelperKind.IsInst
+                || defs.GetValueOrDefault(elemKlass.Id)
+                    is not IrLoad { Access: { MemoryIndex: 0, Offset: var elemOff, Width: var w1 }, Pointer: var arrKlass } elemKlassLoad
+                || w1 != layout.PointerSize
+                || elemOff != (uint)hints.ClassElementClassOffset
+                || defs.GetValueOrDefault(arrKlass.Id)
+                    is not IrLoad { Access: { MemoryIndex: 0, Offset: 0, Width: var w0 }, Pointer: var arrayVal } arrKlassLoad
+                || w0 != layout.PointerSize
+                || GetType(types, arrayVal) is not { Kind: ManagedValueKind.ObjectReference, Type.IsArray: true }
+                || defUse.GetUses(isInstRes).Length != 1
+                || defUse.GetUses(elemKlass).Length != 1
+                || defUse.GetUses(arrKlass).Length != 1
+            )
+                continue;
+
+            var arrKlassIdx = checkBlock.Instructions.IndexOf(arrKlassLoad);
+            var elemKlassIdx = checkBlock.Instructions.IndexOf(elemKlassLoad);
+            var isInstIdx = checkBlock.Instructions.IndexOf(isInstCall);
+            if (arrKlassIdx < 0 || elemKlassIdx < arrKlassIdx || isInstIdx < elemKlassIdx)
+                continue;
+
+            var tailPure = true;
+            for (var k = arrKlassIdx; k < checkBlock.Instructions.Length; k++)
+            {
+                var tailInst = checkBlock.Instructions[k];
+                if (
+                    !ReferenceEquals(tailInst, arrKlassLoad)
+                    && !ReferenceEquals(tailInst, elemKlassLoad)
+                    && !ReferenceEquals(tailInst, isInstCall)
+                    && tailInst is not IrConstant
+                    && !(tailInst is IrNumeric n && !IrSemantics.MayTrap(n))
+                )
+                {
+                    tailPure = false;
+                    break;
+                }
+            }
+            if (!tailPure)
+                continue;
+
+            var failEdge = trueWhenZero ? checkBranch.WhenTrue : checkBranch.WhenFalse;
+            var passEdge = trueWhenZero ? checkBranch.WhenFalse : checkBranch.WhenTrue;
+            if (
+                failEdge.Target == passEdge.Target
+                || cfg.GetPredecessorIds(failEdge.Target) is not [var failPred]
+                || failPred != checkBlock.Id
+                || !IsArrayTypeMismatchThrowBlock(cfg.GetBlock(failEdge.Target))
+            )
+                continue;
+
+            var storeBlock = blocks[cfg.GetBlockIndex(passEdge.Target)];
+            IrValue MapToStoreBlock(IrValue val)
+            {
+                for (var p = 0; p < passEdge.Arguments.Length && p < storeBlock.Parameters.Length; p++)
+                {
+                    if (passEdge.Arguments[p] == val)
+                        return storeBlock.Parameters[p];
+                }
+                return val;
+            }
+            var expectedArray = MapToStoreBlock(arrayVal);
+            var expectedValue = MapToStoreBlock(storedValue);
+            var coversStore = false;
+            foreach (var next in storeBlock.Instructions)
+            {
+                if (next is IrArrayStore { ElementType.IsValueType: false } store && store.Array == expectedArray && store.Value == expectedValue)
+                {
+                    coversStore = true;
+                    break;
+                }
+                if (IrSemantics.HasSideEffects(next) || IrSemantics.MayTrap(next))
+                    break;
+            }
+            if (!coversStore)
+                continue;
+
+            var isStandaloneCheckBlock =
+                checkBlock.Parameters.IsEmpty
+                && checkBlock.Instructions[..arrKlassIdx].All(static i => i is IrConstant || (i is IrNumeric n && !IrSemantics.MayTrap(n)));
+
+            if (isStandaloneCheckBlock && cfg.GetPredecessorIds(checkBlock.Id) is [var predId])
+            {
+                var predIdx = cfg.GetBlockIndex(predId);
+                var predBlock = blocks[predIdx];
+                if (predBlock.Terminator is IrConditionalBranch predBranch)
+                {
+                    var (nullTested, nullTrueWhenZero) = MatchZeroComparison(predBranch.Condition, defs, constants);
+                    var nullBypass = nullTrueWhenZero ? predBranch.WhenTrue : predBranch.WhenFalse;
+                    var nonNullEdge = nullTrueWhenZero ? predBranch.WhenFalse : predBranch.WhenTrue;
+                    if (
+                        nullTested == storedValue
+                        && nonNullEdge.Target == checkBlock.Id
+                        && nullBypass.Target == passEdge.Target
+                        && nullBypass.Arguments.SequenceEqual(passEdge.Arguments)
+                    )
+                    {
+                        blocks[predIdx] = predBlock with { Terminator = new IrBranch(predBranch.Address, passEdge) };
+                        anyFolded = true;
+                        continue;
+                    }
+                }
+            }
+
+            blocks[bIdx] = checkBlock with
+            {
+                Instructions =
+                [
+                    .. checkBlock.Instructions.Where(i =>
+                        !ReferenceEquals(i, arrKlassLoad) && !ReferenceEquals(i, elemKlassLoad) && !ReferenceEquals(i, isInstCall)
+                    ),
+                ],
+                Terminator = new IrBranch(checkBranch.Address, passEdge),
+            };
+            anyFolded = true;
+        }
+
+        if (!anyFolded)
+            return body;
+
+        var updated = body with { Blocks = [.. blocks] };
+        updated = CfgSimplifier.Simplify(updated);
+        updated = DeadCodeEliminator.Eliminate(updated);
+        return updated;
+    }
+
+    private static bool IsArrayTypeMismatchThrowBlock(IrBlock block)
+    {
+        if (block.Terminator is IrThrowRuntimeException { Kind: RuntimeExceptionKind.ArrayTypeMismatch })
+            return block.Instructions.All(static i => !IrSemantics.HasSideEffects(i) && !IrSemantics.MayTrap(i));
+        if (block.Terminator is IrThrow { Exception: var thrown } && !block.Instructions.IsEmpty)
+        {
+            return block.Instructions[^1] is IrNewObject { ObjectType.FullName: "System.ArrayTypeMismatchException" } alloc
+                && alloc.Result == thrown
+                && block.Instructions[..^1].All(static i => !IrSemantics.HasSideEffects(i) && !IrSemantics.MayTrap(i));
+        }
+        return false;
     }
 
     internal static Dictionary<int, IrInstruction> BuildInstructionMap(IrMethodBody body)

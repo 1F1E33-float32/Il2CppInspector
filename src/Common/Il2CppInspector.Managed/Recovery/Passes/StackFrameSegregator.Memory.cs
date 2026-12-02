@@ -18,7 +18,8 @@ internal static partial class StackFrameSegregator
         Dictionary<IrInstruction, ImmutableArray<StackMemoryAccess>> memoryUses,
         Il2CppRuntimeLayout layout,
         DefUseIndex defUse,
-        ImmutableArray<ManagedValueType> types
+        ImmutableArray<ManagedValueType> types,
+        bool splitReferenceCopies
     )
     {
         var cfg = new ControlFlowGraph(body);
@@ -79,6 +80,55 @@ internal static partial class StackFrameSegregator
                 else if (inst is IrLoad narrow && memoryUses.TryGetValue(narrow, out var reads))
                 {
                     var read = reads[0];
+                    if (
+                        splitReferenceCopies
+                        && read.Width == 8
+                        && state.TryGetValue((read.Offset, 4), out var low)
+                        && low is IrStore lowStore
+                        && state.TryGetValue((read.Offset + 4, 4), out var high)
+                        && high is IrStore highStore
+                        && lowStore.Value.Type is IrType.Int32 or IrType.Float32
+                        && highStore.Value.Type is IrType.Int32 or IrType.Float32
+                        && (
+                            types[lowStore.Value.Id].Kind == ManagedValueKind.ObjectReference
+                            || types[highStore.Value.Id].Kind == ManagedValueKind.ObjectReference
+                        )
+                        && defUse.GetUses(narrow.Result) is [{ Kind: ValueUseKind.InstructionOperand } use]
+                        && cfg.GetBlock(use.BlockId).Instructions[use.InstructionIndex] is IrStore target
+                        && target.Value == narrow.Result
+                        && target.Pointer != narrow.Result
+                        && target.Access.Width == 8
+                        && target.Access.Offset <= uint.MaxValue - 4
+                        && memoryUses.ContainsKey(target)
+                    )
+                    {
+                        // A wide stack copy may move references along with scalar words.
+                        // Snapshot the two reaching SSA values at the load and store
+                        // them at the original destination, even for overlapping slots.
+                        var access = target.Access with
+                        {
+                            Width = 4,
+                            AlignmentLog2 = Math.Min(2u, target.Access.AlignmentLog2),
+                        };
+                        var destination = cfg.GetBlock(use.BlockId);
+                        var rewritten = body.Blocks.ToBuilder();
+                        rewritten[cfg.GetBlockIndex(destination.Id)] = destination with
+                        {
+                            Instructions = destination
+                                .Instructions.SetItem(use.InstructionIndex, target with { Access = access, Value = lowStore.Value })
+                                .Insert(
+                                    use.InstructionIndex + 1,
+                                    target with
+                                    {
+                                        Access = access with { Offset = access.Offset + 4 },
+                                        Value = highStore.Value,
+                                    }
+                                ),
+                        };
+                        var sourceIndex = cfg.GetBlockIndex(block.Id);
+                        rewritten[sourceIndex] = rewritten[sourceIndex] with { Instructions = rewritten[sourceIndex].Instructions.Remove(narrow) };
+                        return body with { Blocks = rewritten.ToImmutable() };
+                    }
                     foreach (var (cell, source) in state)
                     {
                         if (
@@ -101,11 +151,7 @@ internal static partial class StackFrameSegregator
                                     types,
                                     ref nextId,
                                     packedFields,
-                                    preserveCopy: defUse.GetUses(narrow.Result)
-                                        is [{ Kind: ValueUseKind.InstructionOperand, BlockId: var copyBlock, InstructionIndex: var copyIndex }]
-                                        && cfg.GetBlock(copyBlock).Instructions[copyIndex] is IrStore copyStore
-                                        && copyStore.Value == narrow.Result
-                                        && copyStore.Access.Width == narrow.Access.Width
+                                    preserveCopy: MemoryAndCallRecoverer.IsSameWidthCopyLoad(narrow, body, defUse)
                                 )
                             )
                             {
@@ -143,7 +189,8 @@ internal static partial class StackFrameSegregator
                         }
                         if (
                             source is not IrStore scalar
-                            || narrow.Result.Type is not (IrType.Int32 or IrType.Int64)
+                            || narrow.Result.Type is not (IrType.Int32 or IrType.Int64 or IrType.Float32)
+                            || narrow.Result.Type == IrType.Float32 && read.Width != 4
                             || scalar.Value.Type is not (IrType.Int32 or IrType.Int64)
                             || cell.Width <= read.Width
                             || read.Offset < cell.Offset
@@ -151,7 +198,25 @@ internal static partial class StackFrameSegregator
                         )
                             continue;
                         var projected = ImmutableArray.CreateBuilder<IrInstruction>();
-                        MemoryAccessNormalizer.ProjectInteger(narrow, scalar.Value, read.Offset - cell.Offset, ref nextId, projected);
+                        if (narrow.Result.Type == IrType.Float32)
+                        {
+                            var bits = new IrValue(nextId++, IrType.Int32);
+                            MemoryAccessNormalizer.ProjectInteger(
+                                narrow with
+                                {
+                                    Result = bits,
+                                },
+                                scalar.Value,
+                                read.Offset - cell.Offset,
+                                ref nextId,
+                                projected
+                            );
+                            projected.Add(new IrNumeric(narrow.Address, IrNumericOperation.Reinterpret, [bits], narrow.Result));
+                        }
+                        else
+                        {
+                            MemoryAccessNormalizer.ProjectInteger(narrow, scalar.Value, read.Offset - cell.Offset, ref nextId, projected);
+                        }
                         projections.Add(narrow, projected.ToImmutable());
                         break;
                     }

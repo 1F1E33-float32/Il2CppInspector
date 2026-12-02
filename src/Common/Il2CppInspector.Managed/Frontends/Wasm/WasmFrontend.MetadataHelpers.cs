@@ -8,6 +8,105 @@ namespace Il2CppInspector.Managed.Frontends.Wasm;
 
 public sealed partial class WasmFrontend
 {
+    private bool IsGenericVirtualResolver(IrMethodBody body, RuntimeHelperLayoutHints hints)
+    {
+        if (
+            body.Signature is not { Parameters: [IrType.Int32, IrType.Int32], Results: [IrType.Int32] }
+            || hints.InflatedFlagMask == 0
+            || hints.InflatedFlagOffset < 0
+            || hints.MethodGenericMethodOffset < 0
+            || hints.GenericMethodDefinitionOffset < 0
+            || hints.GenericMethodContextOffset < 0
+            || hints.ClassInstantiationOffset < 0
+            || hints.MethodInstantiationOffset < 0
+            || body.Blocks[0].Terminator is not IrConditionalBranch guard
+        )
+            return false;
+        var defs = new DefUseIndex(body);
+        var implementation = body.Blocks[0].Parameters[0];
+        var requested = body.Blocks[0].Parameters[1];
+        if (
+            defs.GetDefinition(guard.Condition).Instruction is not IrNumeric { Operation: IrNumericOperation.And, Inputs: [var flags, var mask] }
+            || defs.GetDefinition(mask).Instruction is not IrConstant bits
+            || bits.Bits != hints.InflatedFlagMask
+            || !Load(flags, 1, hints.InflatedFlagOffset, out var tested)
+            || tested != implementation
+        )
+            return false;
+        var cfg = new ControlFlowGraph(body);
+        if (
+            cfg.GetBlock(guard.WhenTrue.Target).Terminator is not IrBranch { Edge: var inflated }
+            || cfg.GetBlock(guard.WhenFalse.Target).Terminator is not IrBranch { Edge: var plain }
+            || plain.Target != inflated.Target
+            || plain.Arguments.Length != 2
+            || inflated.Arguments.Length != 2
+        )
+            return false;
+        var definitionIndex = plain.Arguments.IndexOf(implementation);
+        if (
+            definitionIndex < 0
+            || defs.GetDefinition(plain.Arguments[1 - definitionIndex]).Instruction is not IrConstant { Bits: 0 }
+            || !Load(inflated.Arguments[definitionIndex], 4, hints.GenericMethodDefinitionOffset, out var generic)
+            || !Load(generic, 4, hints.MethodGenericMethodOffset, out var owner)
+            || owner != implementation
+            || !Load(
+                inflated.Arguments[1 - definitionIndex],
+                4,
+                hints.GenericMethodContextOffset + hints.ClassInstantiationOffset,
+                out var classOwner
+            )
+            || classOwner != generic
+        )
+            return false;
+        var join = cfg.GetBlock(plain.Target);
+        // Generic dispatch combines the override's definition and class_inst with
+        // method_inst from the requested MethodInfo in one Il2CppGenericMethod.
+        var stores = join.Instructions.OfType<IrStore>().Where(static s => s.Access is { MemoryIndex: 0, Width: 4 }).ToArray();
+        foreach (var definition in stores.Where(s => s.Value == join.Parameters[definitionIndex]))
+        {
+            if (
+                defs.GetDefinition(definition.Pointer).Instruction
+                    is not IrNumeric { Operation: IrNumericOperation.Subtract, Inputs: [var originalStack, var frameSize] }
+                || defs.GetDefinition(originalStack).Instruction is not IrGlobalRead stack
+                || stack.Index != StackPointerGlobalIndex
+                || defs.GetDefinition(frameSize).Instruction is not IrConstant frame
+            )
+                continue;
+            var start = (long)definition.Access.Offset - hints.GenericMethodDefinitionOffset;
+            if (
+                start >= 0
+                && (ulong)(start + hints.GenericMethodContextOffset + hints.MethodInstantiationOffset + 4) <= frame.Bits
+                && stores.Any(s =>
+                    s.Pointer == definition.Pointer
+                    && s.Access.Offset == start + hints.GenericMethodContextOffset + hints.ClassInstantiationOffset
+                    && s.Value == join.Parameters[1 - definitionIndex]
+                )
+                && stores.Any(s =>
+                    s.Pointer == definition.Pointer
+                    && s.Access.Offset == start + hints.GenericMethodContextOffset + hints.MethodInstantiationOffset
+                    && Load(s.Value, 4, hints.GenericMethodContextOffset + hints.MethodInstantiationOffset, out var spec)
+                    && Load(spec, 4, hints.MethodGenericMethodOffset, out var arg)
+                    && arg == requested
+                )
+            )
+                return true;
+        }
+        return false;
+
+        bool Load(IrValue value, int width, int offset, out IrValue pointer)
+        {
+            pointer = default;
+            if (
+                defs.GetDefinition(value).Instruction is not IrLoad { Access.MemoryIndex: 0 } load
+                || load.Access.Width != width
+                || load.Access.Offset != offset
+            )
+                return false;
+            pointer = load.Pointer;
+            return true;
+        }
+    }
+
     private bool IsArrayStoreCheck(IrMethodBody body, RuntimeHelperLayoutHints hints, int depth)
     {
         if (

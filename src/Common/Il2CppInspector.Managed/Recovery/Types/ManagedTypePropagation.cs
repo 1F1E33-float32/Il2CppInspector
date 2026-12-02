@@ -289,7 +289,17 @@ public static class ManagedTypePropagation
                 if (addr.Index is null)
                 {
                     if (addr.Offset == 0)
+                    {
+                        // An opaque sum decomposes to itself. Its two known integer
+                        // operands still establish a scalar index on the first visit.
+                        if (
+                            baseVal == numeric.Result
+                            && left.Kind is ManagedValueKind.Scalar or ManagedValueKind.ZeroConstant
+                            && right.Kind is ManagedValueKind.Scalar or ManagedValueKind.ZeroConstant
+                        )
+                            return ManagedValueType.Scalar(PrimitiveForIrType(numeric.Result.Type, layout));
                         return baseType;
+                    }
 
                     if (
                         baseType.Kind == ManagedValueKind.ObjectReference
@@ -340,9 +350,18 @@ public static class ManagedTypePropagation
 
                     if (baseType.Kind == ManagedValueKind.StaticFieldsPointer && baseType.Type is not null)
                     {
-                        if (layout.TryResolveStaticFieldChain(baseType.Type, addr.Offset, null, null, out var staticChain))
+                        if (layout.TryResolveStaticFieldChain(baseType.Type, addr.Offset, null, null, out var staticChain, baseType.Flag))
                             return ManagedValueType.ByRef(staticChain[^1].FieldType);
                     }
+                    if (
+                        baseType is { Kind: ManagedValueKind.FieldPointer, Field: { } first }
+                        && first.DeclaringType.DeclaredFields[0] == first
+                        && layout.FieldRecordSize > 0
+                        && addr.Offset > 0
+                        && addr.Offset % layout.FieldRecordSize == 0
+                        && addr.Offset / layout.FieldRecordSize < first.DeclaringType.DeclaredFields.Count
+                    )
+                        return ManagedValueType.FieldPointer(first.DeclaringType.DeclaredFields[(int)(addr.Offset / layout.FieldRecordSize)]);
 
                     if (baseType.Kind == ManagedValueKind.ClassPointer && baseType.Type is not null && addr.Offset == layout.ClassByvalArgOffset)
                     {
@@ -356,7 +375,7 @@ public static class ManagedTypePropagation
                 )
                 {
                     var stride = layout.GetArrayElementStride(arrayType.ElementType);
-                    if (stride > 0 && addr.Scale == stride && addr.Offset == layout.ArrayHeaderSize)
+                    if (stride > 0 && addr.Scale % stride == 0 && addr.Offset == layout.ArrayHeaderSize)
                         return ManagedValueType.ByRef(arrayType.ElementType);
                 }
             }
@@ -429,9 +448,23 @@ public static class ManagedTypePropagation
             && arrType.GetArrayRank() == 1
         )
         {
-            var stride = layout.GetArrayElementStride(arrType.ElementType);
-            if (stride > 0 && addr.Scale == stride && totalOffset == layout.ArrayHeaderSize)
-                return ClassifyLoadedType(arrType.ElementType);
+            var elemType = arrType.ElementType;
+            var stride = layout.GetArrayElementStride(elemType);
+            if (stride > 0 && addr.Scale % stride == 0)
+            {
+                var innerOff = (totalOffset - layout.ArrayHeaderSize) % stride;
+                if (innerOff < 0)
+                    innerOff += stride;
+                if (innerOff == 0 && width == stride && !Il2CppRuntimeLayout.IsStructAggregate(elemType))
+                    return ClassifyLoadedType(elemType);
+                if (
+                    Il2CppRuntimeLayout.IsStructAggregate(elemType)
+                    && layout.TryResolveInstanceFieldChain(elemType, true, innerOff, width, null, out var elemChain)
+                )
+                    return ClassifyLoadedType(elemChain[^1].FieldType);
+                if (innerOff == 0 && width == stride)
+                    return ClassifyLoadedType(elemType);
+            }
         }
 
         if (addr.Index is not null)
@@ -466,6 +499,8 @@ public static class ManagedTypePropagation
                             {
                                 return ClassifyLoadedType(elemChain[^1].FieldType);
                             }
+                            if (innerOff == 0 && width == stride)
+                                return ClassifyLoadedType(elemType);
                         }
                     }
                 }
@@ -494,6 +529,13 @@ public static class ManagedTypePropagation
                 var classOff = (int)totalOffset;
                 if (
                     baseType.IsExactClassPointer
+                    && classOff == layout.ClassFieldsOffset
+                    && width == layout.PointerSize
+                    && baseType.Type.DeclaredFields.Count > 0
+                )
+                    return ManagedValueType.FieldPointer(baseType.Type.DeclaredFields[0]);
+                if (
+                    baseType.IsExactClassPointer
                     && baseType.Type.IsArray
                     && classOff == layout.HelperHints.ClassElementClassOffset
                     && width == layout.PointerSize
@@ -517,7 +559,10 @@ public static class ManagedTypePropagation
                 break;
 
             case ManagedValueKind.MethodPointer when baseType.Method is not null && width == layout.PointerSize:
-                if (totalOffset == layout.MethodCodeOffset && layout.MethodCodeOffset >= 0)
+                if (
+                    (totalOffset == layout.MethodCodeOffset && layout.MethodCodeOffset >= 0)
+                    || (totalOffset == layout.MethodVirtualCodeOffset && layout.MethodVirtualCodeOffset >= 0)
+                )
                     return new(ManagedValueKind.MethodCodePointer, Method: baseType.Method);
                 if (totalOffset == layout.MethodRgctxDataOffset && layout.MethodRgctxDataOffset >= 0)
                     return ManagedValueType.RgctxPointer(baseType.Method.DeclaringType, baseType.Method);
@@ -526,7 +571,7 @@ public static class ManagedTypePropagation
                 break;
 
             case ManagedValueKind.StaticFieldsPointer when baseType.Type is not null:
-                if (layout.TryResolveStaticFieldChain(baseType.Type, totalOffset, width, null, out var staticFields))
+                if (layout.TryResolveStaticFieldChain(baseType.Type, totalOffset, width, null, out var staticFields, baseType.Flag))
                     return ClassifyLoadedType(staticFields[^1].FieldType);
                 break;
 
@@ -624,6 +669,11 @@ public static class ManagedTypePropagation
                 case RuntimeHelperKind.GetStaticFieldData when call.Arguments.Length == 1:
                     if (Get(types, call.Arguments[0]) is { Kind: ManagedValueKind.FieldPointer, Field: { } sField })
                         return ManagedValueType.ByRef(sField.FieldType);
+                    break;
+
+                case RuntimeHelperKind.GetThreadStaticData when call.Arguments.Length == 1:
+                    if (Get(types, call.Arguments[0]) is { Kind: ManagedValueKind.ClassPointer, IsExactClassPointer: true, Type: { } tlsType })
+                        return ManagedValueType.StaticFieldsPointer(tlsType, isThreadStatic: true);
                     break;
 
                 case RuntimeHelperKind.GetInstanceFieldData when call.Arguments.Length == 2:

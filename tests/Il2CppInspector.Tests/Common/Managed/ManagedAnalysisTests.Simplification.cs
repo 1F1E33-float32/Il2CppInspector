@@ -299,6 +299,90 @@ internal static partial class ManagedAnalysisTests
             "Unscaled commuted array indexing requires typed base/index evidence while plain scalar addition remains ambiguous"
         );
 
+        var laneShift = new IrValue(8, IrType.Int32);
+        var laneScaled = new IrValue(9, IrType.Int32);
+        var laneBias = new IrValue(10, IrType.Int32);
+        var laneDisplaced = new IrValue(11, IrType.Int32);
+        var baseDisplaced = new IrValue(12, IrType.Int32);
+        var unrolledPtr = new IrValue(13, IrType.Int32);
+        var unrolledBody = new IrMethodBody(
+            DummyTarget(27),
+            new([IrType.Int32, IrType.Int32], [IrType.Int32]),
+            [],
+            [
+                new(
+                    0,
+                    [objBase, elemIdx],
+                    [
+                        new IrConstant(1, headerOff, 16),
+                        new IrNumeric(2, IrNumericOperation.Add, [objBase, headerOff], baseDisplaced),
+                        new IrConstant(3, laneShift, 3),
+                        new IrNumeric(4, IrNumericOperation.ShiftLeft, [elemIdx, laneShift], laneScaled),
+                        new IrConstant(5, laneBias, 8),
+                        new IrNumeric(6, IrNumericOperation.Add, [laneScaled, laneBias], laneDisplaced),
+                        new IrNumeric(7, IrNumericOperation.Add, [baseDisplaced, laneDisplaced], unrolledPtr),
+                        new IrLoad(8, new(0, 0, 2, 4, false), unrolledPtr, elemVal),
+                    ],
+                    new IrReturn(9, [elemVal])
+                ),
+            ],
+            14
+        );
+        Check(
+            AddressAnalysis.DecomposePointer(unrolledPtr, new DefUseIndex(unrolledBody)) == new AddressExpression(objBase, 24, elemIdx, 8),
+            "AddressAnalysis merges pre-biased base pointers and per-lane scaled index displacements from unrolled loops"
+        );
+
+        // KnownBitsAnalysis preserves trailing-zero alignment across additive loop phis while widening non-invariant upper bits.
+        var bound = new IrValue(0, IrType.Int32);
+        var zeroConst = new IrValue(1, IrType.Int32);
+        var alignedPhi = new IrValue(2, IrType.Int32);
+        var unitPhi = new IrValue(3, IrType.Int32);
+        var stepFour = new IrValue(4, IrType.Int32);
+        var stepOne = new IrValue(5, IrType.Int32);
+        var stepTwo = new IrValue(6, IrType.Int32);
+        var alignedPlusTwo = new IrValue(7, IrType.Int32);
+        var nextAligned = new IrValue(8, IrType.Int32);
+        var nextUnit = new IrValue(9, IrType.Int32);
+        var loopCond = new IrValue(10, IrType.Int32);
+        var loopKnownBitsBody = new IrMethodBody(
+            DummyTarget(28),
+            new([IrType.Int32], [IrType.Int32]),
+            [],
+            [
+                new(0, [bound], [new IrConstant(1, zeroConst, 0)], new IrBranch(2, new(1, [zeroConst, zeroConst]))),
+                new(
+                    1,
+                    [alignedPhi, unitPhi],
+                    [
+                        new IrConstant(3, stepTwo, 2),
+                        new IrNumeric(4, IrNumericOperation.Add, [alignedPhi, stepTwo], alignedPlusTwo),
+                        new IrConstant(5, stepFour, 4),
+                        new IrNumeric(6, IrNumericOperation.Add, [alignedPhi, stepFour], nextAligned),
+                        new IrConstant(7, stepOne, 1),
+                        new IrNumeric(8, IrNumericOperation.Add, [unitPhi, stepOne], nextUnit),
+                        new IrNumeric(9, IrNumericOperation.LessSigned, [nextUnit, bound], loopCond),
+                    ],
+                    new IrConditionalBranch(10, loopCond, new(1, [nextAligned, nextUnit]), new(2, []))
+                ),
+                new(2, [], [], new IrReturn(11, [alignedPlusTwo])),
+            ],
+            11
+        );
+        var loopKb = KnownBitsAnalysis.Analyze(new ControlFlowGraph(loopKnownBitsBody));
+        var alignedBits = loopKb.GetKnownBits(alignedPhi);
+        var plusTwoBits = loopKb.GetKnownBits(alignedPlusTwo);
+        var unitBits = loopKb.GetKnownBits(unitPhi);
+        Check(
+            alignedBits.KnownZero == 0b11UL
+                && alignedBits.KnownOne == 0UL
+                && plusTwoBits.KnownZero == 0b01UL
+                && plusTwoBits.KnownOne == 0b10UL
+                && unitBits.KnownZero == 0UL
+                && unitBits.KnownOne == 0UL,
+            "KnownBitsAnalysis preserves additive alignment bits across loop back-edges while widening non-invariant upper bits"
+        );
+
         // 7. Loop-preheader empty join block preservation, single-predecessor parameter forwarding and chained CSE resolution.
         var preCond = new IrValue(0, IrType.Int32);
         var preN = new IrValue(1, IrType.Int32);
@@ -366,7 +450,66 @@ internal static partial class ManagedAnalysisTests
         VerifyPipelineEquivalence("preheader-join-and-chained-cse-true", preheaderLoopBody, [1, 3]);
         VerifyPipelineEquivalence("preheader-join-and-chained-cse-false", preheaderLoopBody, [0, 0x120]);
 
-        // 8. Cancellation propagates cleanly rather than producing partial or failed output.
+        // 8. Multi-block dead parameter cycles and their pure external inputs are pruned while live loop parameters remain.
+        var cycleBound = new IrValue(0, IrType.Int32);
+        var cZeroSeed = new IrValue(1, IrType.Int32);
+        var cNinetyNine = new IrValue(2, IrType.Int32);
+        var deadSeed = new IrValue(3, IrType.Int32);
+        var liveP1 = new IrValue(4, IrType.Int32);
+        var deadP1 = new IrValue(5, IrType.Int32);
+        var liveP2 = new IrValue(6, IrType.Int32);
+        var deadP2 = new IrValue(7, IrType.Int32);
+        var liveP3 = new IrValue(8, IrType.Int32);
+        var deadP3 = new IrValue(9, IrType.Int32);
+        var cUnitStep = new IrValue(10, IrType.Int32);
+        var nextLive = new IrValue(11, IrType.Int32);
+        var nextDead = new IrValue(12, IrType.Int32);
+        var cycleCond = new IrValue(13, IrType.Int32);
+        var deadCycleBody = new IrMethodBody(
+            DummyTarget(29),
+            new([IrType.Int32], [IrType.Int32]),
+            [],
+            [
+                new(
+                    0,
+                    [cycleBound],
+                    [
+                        new IrConstant(1, cZeroSeed, 0),
+                        new IrConstant(2, cNinetyNine, 99),
+                        new IrNumeric(3, IrNumericOperation.Add, [cycleBound, cNinetyNine], deadSeed),
+                    ],
+                    new IrBranch(4, new(1, [cZeroSeed, deadSeed]))
+                ),
+                new(1, [liveP1, deadP1], [], new IrBranch(5, new(2, [liveP1, deadP1]))),
+                new(2, [liveP2, deadP2], [], new IrBranch(6, new(3, [liveP2, deadP2]))),
+                new(
+                    3,
+                    [liveP3, deadP3],
+                    [
+                        new IrConstant(7, cUnitStep, 1),
+                        new IrNumeric(8, IrNumericOperation.Add, [liveP3, cUnitStep], nextLive),
+                        new IrNumeric(9, IrNumericOperation.Xor, [deadP3, cUnitStep], nextDead),
+                        new IrNumeric(10, IrNumericOperation.LessSigned, [nextLive, cycleBound], cycleCond),
+                    ],
+                    new IrConditionalBranch(11, cycleCond, new(1, [nextLive, nextDead]), new(4, []))
+                ),
+                new(4, [], [], new IrReturn(12, [nextLive])),
+            ],
+            14
+        );
+        VerifyPipelineEquivalence("multi-block-dead-param-cycle", deadCycleBody, [5]);
+        var simplifiedCycle = MethodAnalysis.Simplify(deadCycleBody).Body;
+        Check(
+            simplifiedCycle.Blocks.All(static b => b.Id == 0 || b.Parameters.Length <= 1)
+                && !simplifiedCycle
+                    .Blocks.SelectMany(static b => b.Instructions)
+                    .OfType<IrNumeric>()
+                    .Any(static n => n.Operation == IrNumericOperation.Xor)
+                && !simplifiedCycle.Blocks.SelectMany(static b => b.Instructions).OfType<IrConstant>().Any(static c => c.Bits == 99),
+            "DeadCodeEliminator prunes multi-block dead parameter cycles and cascades liveness removal to pure external inputs"
+        );
+
+        // 9. Cancellation propagates cleanly rather than producing partial or failed output.
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Check(

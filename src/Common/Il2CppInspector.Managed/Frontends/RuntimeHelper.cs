@@ -45,6 +45,7 @@ public enum RuntimeHelperKind
     GetObjectType,
     CompareExchange,
     GetStaticFieldData,
+    GetThreadStaticData,
     GetInstanceFieldData,
     GcWriteBarrier,
     MemoryCopy,
@@ -58,6 +59,9 @@ public enum RuntimeHelperKind
     RaiseDivideByZeroException,
     RaiseOverflowException,
     RaiseArrayTypeMismatchException,
+    ResolveGenericVirtualMethod,
+    MemoryMove,
+    RaiseProfileException,
 }
 
 /// <summary>Describes a recognized runtime helper function and its operand conventions.</summary>
@@ -92,7 +96,14 @@ public readonly record struct RuntimeHelperLayoutHints(
     int GenericMethodContextOffset = -1,
     int ClassImageOffset = -1,
     int ReflectionTypeHandleOffset = -1,
-    int ClassElementClassOffset = -1
+    int ClassElementClassOffset = -1,
+    int ClassThreadStaticFieldsOffset = -1,
+    int MethodFlagsOffset = -1,
+    int MethodParametersCountOffset = -1,
+    int InflatedFlagOffset = -1,
+    ulong InflatedFlagMask = 0,
+    int ClassInstantiationOffset = -1,
+    int MethodInstantiationOffset = -1
 );
 
 /// <summary>Architecture-neutral frontend contract consumed by <c>Recovery</c> and <c>Pipeline</c>.</summary>
@@ -128,11 +139,28 @@ public interface IManagedFrontend
     /// <summary>Resolves a cached internal-call pointer verified against its metadata-declared native wrapper.</summary>
     bool TryResolveInternalCallCache(ulong address, out IrFunctionTarget target, out ulong resolverIdentity, out ulong nameAddress);
 
+    /// <summary>Checks whether the entire native body only resolves and forwards the method's own runtime implementation.</summary>
+    bool IsRuntimeInternalCallWrapper(MethodBase method, IrMethodBody body);
+
     /// <summary>Returns <see langword="true"/> when <paramref name="target"/> has a body that provably never reads <paramref name="nativeParameterIndex"/>.</summary>
     bool IsNativeParameterUnused(IrFunctionTarget target, int nativeParameterIndex);
 
     /// <summary>Finds Il2CppDefaults class globals verified against initialization calls and header field offsets.</summary>
     ImmutableDictionary<ulong, TypeInfo> FindRuntimeTypeGlobals(ImmutableDictionary<string, int> classOffsets, int corlibOffset);
+
+    /// <summary>Returns whether <paramref name="address"/> is a verified <c>Il2CppDefaults::corlib</c> runtime image global.</summary>
+    bool IsCorlibImageGlobal(ulong address);
+
+    /// <summary>Resolves a runtime exception factory call when its image, type name and optional message literal are statically proven.</summary>
+    bool TryResolveExceptionFactory(
+        IrDirectCall call,
+        in RuntimeHelperLayoutHints hints,
+        Func<IrValue, ulong?> tryGetConstant,
+        Func<IrValue, ulong?> tryGetConstantLoadAddress,
+        out TypeInfo exceptionType,
+        out string message,
+        out bool hasMessage
+    );
 }
 
 /// <summary>Ambient per-thread generic instantiation oracle used while recovering open generic method bodies from canonical compiled specs.</summary>

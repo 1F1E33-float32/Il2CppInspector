@@ -5,6 +5,7 @@ internal static partial class ManagedRecoveryTests
     private static byte[] AssembleWasmModule(
         byte[] initializedData,
         uint staticFieldsOff,
+        uint threadStaticFieldsOff,
         uint cctorFinishedOff,
         uint instanceSizeOff,
         uint elementSizeOff,
@@ -13,7 +14,8 @@ internal static partial class ManagedRecoveryTests
         uint strNullRefEx,
         uint strInvalidCastEx,
         bool internalCallFixture,
-        bool directInternalCall
+        bool directInternalCall,
+        bool noreturnAcceptFieldToken
     )
     {
         // Function type signatures in section 1:
@@ -91,6 +93,10 @@ internal static partial class ManagedRecoveryTests
             4, // 37: Widget.CallAmbiguousGeneric (v, method) -> (i32)
             4, // 38: Widget.EscapedStackAndTrap (flag, method) -> (i32)
             4, // 39: GenericUtil.Identity_Shared (value, method) -> (i32)
+            2, // 40: ThreadStaticDataGetData (offset) -> (i32)
+            2, // 41: GetThreadStaticData (klass) -> (i32)
+            6, // 42: il2cpp_array_new_full (klass, lengths, lowerBounds)
+            4, // 43: wrapper supplying null lower bounds
         ];
 
         var funcSection = Bytes(w =>
@@ -113,16 +119,18 @@ internal static partial class ManagedRecoveryTests
             w.Write((byte)0x0B);
         });
 
-        // Export only il2cpp_type_get_object (fn#14) and il2cpp_init (fn#20); all other helpers are stripped!
         var exportSection = Bytes(w =>
         {
-            U(w, 2);
+            U(w, 3);
             Name(w, "il2cpp_type_get_object");
             w.Write((byte)0);
             U(w, 14);
             Name(w, "il2cpp_init");
             w.Write((byte)0);
             U(w, 20);
+            Name(w, "il2cpp_array_new_full");
+            w.Write((byte)0);
+            U(w, 42);
         });
 
         // Element segment mapping table slots 1..20 -> [fn#19, fn#21..fn#39]
@@ -803,7 +811,48 @@ internal static partial class ManagedRecoveryTests
                     LocalGet(w, 0);
                 }
             ),
+            // fn#40: ThreadStaticDataGetData (offset) -> (i32)
+            Code(
+                [],
+                w =>
+                {
+                    LocalGet(w, 0);
+                    I32Const(w, 0x18800);
+                    w.Write((byte)0x6A);
+                }
+            ),
+            // fn#41: GetThreadStaticData (klass) -> (i32)
+            Code(
+                [],
+                w =>
+                {
+                    LocalGet(w, 0);
+                    Load32(w, threadStaticFieldsOff);
+                    Call(w, 40);
+                }
+            ),
+            Code([], static w => I32Const(w, 0)),
+            Code(
+                [],
+                static w =>
+                {
+                    LocalGet(w, 0);
+                    LocalGet(w, 1);
+                    I32Const(w, 0);
+                    Call(w, 42);
+                }
+            ),
         };
+
+        if (noreturnAcceptFieldToken)
+            bodies[28 - 3] = Code(
+                [],
+                w =>
+                {
+                    Call(w, 18);
+                    w.Write((byte)0x00);
+                }
+            );
 
         if (internalCallFixture)
             bodies[30 - 3] = Code(
