@@ -2,6 +2,7 @@ using Il2CppInspector.Next;
 using Il2CppInspector.Next.BinaryMetadata;
 using Il2CppInspector.Plugins;
 using Il2CppInspector.Reflection;
+using VersionedSerialization;
 
 namespace Il2CppInspector;
 
@@ -20,11 +21,11 @@ internal abstract class MoraxV1Adapter : MoraxAdapter
     public override IEnumerable<AdditionalMetadataUsage> AdditionalUsages => AdditionalUsageList;
     public override int VTableSlotSize => 16;
 
-    protected MoraxV1Adapter(IFileFormatStream image, byte[] data, GamePlugin plugin, EventHandler<string> status)
+    protected MoraxV1Adapter(IFileFormatStream image, byte[] data, GamePlugin plugin, EventHandler<string> status, StructVersion? version = null)
         : base(image, plugin)
     {
         Data = data;
-        Metadata = Metadata.CreateForPlugin(data, this, MetadataVersions.V290, status);
+        Metadata = Metadata.CreateForPlugin(data, this, version ?? MetadataVersions.V290, status);
         Binary = new Il2CppBinaryX64(image, status);
     }
 
@@ -96,7 +97,10 @@ internal abstract class MoraxV1Adapter : MoraxAdapter
         if (definitionType == 0)
             return null;
         var definition = checked((int)Image.ReadMappedUInt64(definitionType));
-        var arguments = model.ResolveGenericArguments(Binary.GenericInstances[GenericInstances[Image.ReadMappedUInt64(record + 8)]]);
+        var instance = Image.ReadMappedUInt64(record + 8);
+        if ((uint)definition >= Metadata.Types.Length || !GenericInstances.TryGetValue(instance, out var index))
+            throw new InvalidDataException("MORAX generic class has an invalid definition or instance.");
+        var arguments = model.ResolveGenericArguments(Binary.GenericInstances[index]);
         var result = model.TypesByDefinitionIndex[definition].MakeGenericType(arguments);
         if (!result.IsEnum && GenericLayoutGroups.TryGetValue(checked((int)type.Data.Value), out var group))
             result.SetGameLayoutGroup(group);
