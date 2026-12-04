@@ -18,6 +18,7 @@ public enum ManagedValueKind
     TypeHandlePointer,
     MethodPointer,
     MethodCodePointer,
+    MethodInvokerPointer,
     FieldPointer,
     StaticFieldsPointer,
     RgctxPointer,
@@ -114,6 +115,13 @@ public readonly record struct ManagedValueType(
 
         if (
             left.Kind == ManagedValueKind.StackSlotAddress
+            && right.Kind == ManagedValueKind.StackSlotAddress
+            && ReferenceEquals(left.Type, right.Type)
+        )
+            return ByRef(left.Type);
+
+        if (
+            left.Kind == ManagedValueKind.StackSlotAddress
             && right.Kind == ManagedValueKind.ByRef
             && Il2CppRuntimeLayout.TypesMatch(left.Type, right.Type)
         )
@@ -196,6 +204,22 @@ public readonly record struct ManagedValueType(
         return false;
     }
 
-    private static bool ImplementsOrEqualsInterface(TypeInfo candidate, TypeInfo iface) =>
-        Il2CppRuntimeLayout.TypesMatch(candidate, iface) || candidate.ImplementedInterfaces.Any(i => Il2CppRuntimeLayout.TypesMatch(i, iface));
+    private static bool ImplementsOrEqualsInterface(TypeInfo candidate, TypeInfo iface)
+    {
+        var visited = new HashSet<TypeInfo>();
+        var pending = new Stack<TypeInfo>();
+        pending.Push(candidate);
+        while (pending.TryPop(out var type))
+        {
+            if (!visited.Add(type))
+                continue;
+            if (Il2CppRuntimeLayout.TypesMatch(type, iface))
+                return true;
+            if (type.BaseType is { } parent)
+                pending.Push(parent);
+            foreach (var implemented in type.ImplementedInterfaces)
+                pending.Push(implemented);
+        }
+        return false;
+    }
 }

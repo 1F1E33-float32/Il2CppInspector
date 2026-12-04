@@ -14,6 +14,102 @@ namespace Il2CppInspector.Managed.Recovery.Passes;
 /// <summary>Exposes conditional native addresses without speculating memory accesses across control flow.</summary>
 internal static class MemoryAccessNormalizer
 {
+    internal static IrMethodBody NormalizeAlignedArrayAddresses(IrMethodBody body, Il2CppRuntimeLayout layout, ImmutableArray<ManagedValueType> types)
+    {
+        var definitions = new DefUseIndex(body);
+        KnownBitsAnalysis knownBits = null;
+        var next = body.ValueCount;
+        var changed = false;
+        var blocks = body.Blocks.ToBuilder();
+        for (var b = 0; b < blocks.Count; b++)
+        {
+            var instructions = ImmutableArray.CreateBuilder<IrInstruction>();
+            foreach (var instruction in blocks[b].Instructions)
+            {
+                if (instruction is not IrNumeric { Operation: IrNumericOperation.Add } add)
+                {
+                    instructions.Add(instruction);
+                    continue;
+                }
+                var expression = AddressAnalysis.DecomposePointer(
+                    add.Result,
+                    definitions,
+                    isUnscaledIndex: (array, index) => ManagedTypePropagation.IsArrayIndex(array, index, types.AsSpan())
+                );
+                if (
+                    expression is not { Base: { } receiver, Index: { } indexValue }
+                    || types[receiver.Id] is not { Kind: ManagedValueKind.ObjectReference, Type.IsArray: true } arrayType
+                    || arrayType.Type.GetArrayRank() != 1
+                )
+                {
+                    instructions.Add(instruction);
+                    continue;
+                }
+                if (
+                    expression.Offset == layout.ArrayHeaderSize
+                    && expression.Scale == 1
+                    && definitions.GetDefinition(indexValue).Instruction
+                        is IrNumeric { Operation: IrNumericOperation.Multiply, Inputs: [var left, var right] }
+                    && (IsRuntimeStride(left, receiver) || IsRuntimeStride(right, receiver))
+                )
+                {
+                    var runtimeIndex = IsRuntimeStride(left, receiver) ? right : left;
+                    instructions.Add(new IrArrayElementAddress(add.Address, receiver, runtimeIndex, arrayType.Type.ElementType, add.Result));
+                    changed = true;
+                    continue;
+                }
+                var stride = layout.GetArrayElementStride(arrayType.Type.ElementType);
+                if (
+                    stride <= 1
+                    || (stride & (stride - 1)) != 0
+                    || expression.Scale <= 0
+                    || expression.Scale >= stride
+                    || stride % expression.Scale != 0
+                )
+                {
+                    instructions.Add(instruction);
+                    continue;
+                }
+                var ratio = stride / expression.Scale;
+                knownBits ??= KnownBitsAnalysis.Analyze(new ControlFlowGraph(body));
+                if ((knownBits.GetKnownBits(indexValue).KnownZero & (uint)(ratio - 1)) != (uint)(ratio - 1))
+                {
+                    instructions.Add(instruction);
+                    continue;
+                }
+                // LLVM can fold (index / wordBits) * wordBytes into a right shift
+                // and an AND. Proven zero low bits permit exact unsigned division
+                // of the byte index, exposing the element stride again.
+                var shift = new IrValue(next++, indexValue.Type);
+                var index = new IrValue(next++, indexValue.Type);
+                var factor = new IrValue(next++, indexValue.Type);
+                var scaled = new IrValue(next++, indexValue.Type);
+                instructions.Add(new IrConstant(add.Address, shift, (ulong)System.Numerics.BitOperations.Log2((uint)ratio)));
+                instructions.Add(new IrNumeric(add.Address, IrNumericOperation.ShiftRightUnsigned, [indexValue, shift], index));
+                instructions.Add(new IrConstant(add.Address, factor, (ulong)stride));
+                instructions.Add(new IrNumeric(add.Address, IrNumericOperation.Multiply, [index, factor], scaled));
+                var result = expression.Offset == 0 ? add.Result : new IrValue(next++, add.Result.Type);
+                instructions.Add(new IrNumeric(add.Address, IrNumericOperation.Add, [receiver, scaled], result));
+                if (expression.Offset != 0)
+                {
+                    var offset = new IrValue(next++, add.Result.Type);
+                    instructions.Add(new IrConstant(add.Address, offset, IrSemantics.MaskBits(unchecked((ulong)expression.Offset), offset.Type)));
+                    instructions.Add(new IrNumeric(add.Address, IrNumericOperation.Add, [result, offset], add.Result));
+                }
+                changed = true;
+            }
+            blocks[b] = blocks[b] with { Instructions = instructions.ToImmutable() };
+        }
+        return changed ? body with { Blocks = blocks.ToImmutable(), ValueCount = next } : body;
+
+        bool IsRuntimeStride(IrValue value, IrValue array) =>
+            definitions.GetDefinition(value).Instruction is IrLoad { Access: { MemoryIndex: 0, Width: 4, Offset: var offset }, Pointer: var klass }
+            && offset == layout.HelperHints.ClassElementSizeOffset
+            && definitions.GetDefinition(klass).Instruction is IrLoad { Access: { MemoryIndex: 0, Offset: 0, Width: var width }, Pointer: var owner }
+            && width == layout.PointerSize
+            && owner == array;
+    }
+
     internal static void ProjectInteger(
         IrLoad load,
         IrValue value,
@@ -144,8 +240,12 @@ internal static class MemoryAccessNormalizer
                 var uses = defUse.GetUses(parameter);
                 if (TryHoistMergedLoads(body, cfg, defUse, block, index, parameter, uses, layout, types, out var hoisted))
                     return hoisted;
+                if (TryDistributeMergedLoad(body, cfg, block, index, parameter, uses, types, out var distributedLoad))
+                    return distributedLoad;
                 if (kind != ManagedValueKind.Conflict)
                     continue;
+                if (TryDistributeMergedStore(body, cfg, block, parameter, uses, types, out var distributed))
+                    return distributed;
                 var width = 0;
                 var compatibleUses = !uses.IsEmpty;
                 foreach (var use in uses)
@@ -256,6 +356,168 @@ internal static class MemoryAccessNormalizer
             }
         }
         return body;
+    }
+
+    private static bool TryDistributeMergedLoad(
+        IrMethodBody body,
+        ControlFlowGraph cfg,
+        IrBlock block,
+        int parameterIndex,
+        IrValue parameter,
+        ImmutableArray<ValueUse> uses,
+        ImmutableArray<ManagedValueType> types,
+        out IrMethodBody rewritten
+    )
+    {
+        rewritten = body;
+        if (
+            uses is not [{ Kind: ValueUseKind.InstructionOperand, BlockId: var id, InstructionIndex: var index }]
+            || id != block.Id
+            || block.Instructions[index] is not IrLoad { Access.MemoryIndex: 0 } load
+            || load.Pointer != parameter
+            || block.Instructions[..index].Any(static i => i is not (IrConstant or IrNumeric) || IrSemantics.MayTrap(i))
+        )
+            return false;
+        var incoming = cfg.GetIncomingEdges(block.Id);
+        if (
+            incoming.Length < 2
+            || incoming.Any(e =>
+                e.SourceBlockId == block.Id
+                || cfg.GetBlock(e.SourceBlockId).Terminator is not (IrBranch or IrConditionalBranch or IrSwitch)
+                || types[e.Edge.Arguments[parameterIndex].Id].Kind
+                    is not (ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress or ManagedValueKind.Scalar)
+            )
+            || !incoming.Any(e => types[e.Edge.Arguments[parameterIndex].Id].Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress)
+        )
+            return false;
+        var next = body.ValueCount;
+        var nextBlock = body.Blocks.Max(static b => b.Id) + 1;
+        var blocks = body.Blocks.ToBuilder();
+        foreach (var sourceId in incoming.Select(static e => e.SourceBlockId).Distinct())
+        {
+            var sourceIndex = cfg.GetBlockIndex(sourceId);
+            var source = blocks[sourceIndex];
+            IrEdge Rewrite(IrEdge edge)
+            {
+                if (edge.Target != block.Id)
+                    return edge;
+                var result = new IrValue(next++, load.Result.Type);
+                var bridge = nextBlock++;
+                // Execute the load only after selecting this edge. A shadow-frame
+                // address stays on its own path instead of escaping into a phi.
+                blocks.Add(
+                    new(
+                        bridge,
+                        [],
+                        [load with { Pointer = edge.Arguments[parameterIndex], Result = result }],
+                        new IrBranch(source.Terminator.Address, edge with { Arguments = edge.Arguments.SetItem(parameterIndex, result) })
+                    )
+                );
+                return new(bridge, []);
+            }
+            blocks[sourceIndex] = source with
+            {
+                Terminator = source.Terminator switch
+                {
+                    IrBranch branch => branch with { Edge = Rewrite(branch.Edge) },
+                    IrConditionalBranch branch => branch with { WhenTrue = Rewrite(branch.WhenTrue), WhenFalse = Rewrite(branch.WhenFalse) },
+                    IrSwitch branch => branch with { Cases = [.. branch.Cases.Select(Rewrite)], Default = Rewrite(branch.Default) },
+                    _ => source.Terminator,
+                },
+            };
+        }
+        blocks[cfg.GetBlockIndex(block.Id)] = block with
+        {
+            Parameters = block.Parameters.SetItem(parameterIndex, load.Result),
+            Instructions = block.Instructions.RemoveAt(index),
+        };
+        rewritten = body with { Blocks = blocks.ToImmutable(), ValueCount = next };
+        return true;
+    }
+
+    private static bool TryDistributeMergedStore(
+        IrMethodBody body,
+        ControlFlowGraph cfg,
+        IrBlock block,
+        IrValue parameter,
+        ImmutableArray<ValueUse> uses,
+        ImmutableArray<ManagedValueType> types,
+        out IrMethodBody rewritten
+    )
+    {
+        rewritten = body;
+        if (
+            uses is not [{ Kind: ValueUseKind.InstructionOperand, BlockId: var blockId, InstructionIndex: var storeIndex }]
+            || blockId != block.Id
+            || block.Instructions[storeIndex] is not IrStore { Access.MemoryIndex: 0 } store
+            || store.Pointer != parameter
+            || store.Value == parameter
+            || block
+                .Instructions[..storeIndex]
+                .Any(static i => i is not (IrConstant or IrNumeric) || IrSemantics.HasSideEffects(i) || IrSemantics.MayTrap(i))
+        )
+            return false;
+        var incoming = cfg.GetIncomingEdges(block.Id);
+        var parameterIndex = block.Parameters.IndexOf(parameter);
+        if (
+            incoming.IsEmpty
+            || incoming.Any(e =>
+                e.SourceBlockId == block.Id
+                || types[e.Edge.Arguments[parameterIndex].Id].Kind is not (ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress)
+            )
+        )
+            return false;
+        var nextBlock = body.Blocks.Max(static b => b.Id) + 1;
+        var nextValue = body.ValueCount;
+        var bridges = new List<IrBlock>();
+        var blocks = body.Blocks.ToBuilder();
+        foreach (var sourceId in incoming.Select(static e => e.SourceBlockId).Distinct())
+        {
+            var sourceIndex = cfg.GetBlockIndex(sourceId);
+            var source = blocks[sourceIndex];
+            IrEdge Map(IrEdge edge)
+            {
+                if (edge.Target != block.Id)
+                    return edge;
+                var replacements = new Dictionary<int, IrValue>();
+                IrValue Argument(IrValue value)
+                {
+                    if (replacements.TryGetValue(value.Id, out var replacement))
+                        return replacement;
+                    var index = block.Parameters.IndexOf(value);
+                    return index >= 0 ? edge.Arguments[index] : value;
+                }
+                var bridge = nextBlock++;
+                var instructions = ImmutableArray.CreateBuilder<IrInstruction>();
+                foreach (var instruction in block.Instructions[..storeIndex])
+                {
+                    var mapped = IrSemantics.RewriteOperands(instruction, Argument);
+                    foreach (var result in IrSemantics.GetResults(instruction))
+                        replacements.Add(result.Id, new(nextValue++, result.Type));
+                    instructions.Add(IrSemantics.RewriteResults(mapped, Argument));
+                }
+                instructions.Add(IrSemantics.RewriteOperands(store, Argument));
+                // Keep the write on its selected edge, after all predecessor
+                // effects and before the join. Each address retains its own field
+                // or array-element type instead of forcing incompatible byrefs.
+                bridges.Add(new(bridge, [], instructions.ToImmutable(), new IrBranch(store.Address, edge)));
+                return new(bridge, []);
+            }
+            blocks[sourceIndex] = source with
+            {
+                Terminator = source.Terminator switch
+                {
+                    IrBranch branch => branch with { Edge = Map(branch.Edge) },
+                    IrConditionalBranch branch => branch with { WhenTrue = Map(branch.WhenTrue), WhenFalse = Map(branch.WhenFalse) },
+                    IrSwitch branch => branch with { Cases = [.. branch.Cases.Select(Map)], Default = Map(branch.Default) },
+                    _ => source.Terminator,
+                },
+            };
+        }
+        var joinIndex = cfg.GetBlockIndex(block.Id);
+        blocks[joinIndex] = block with { Instructions = block.Instructions.RemoveAt(storeIndex) };
+        rewritten = body with { Blocks = [.. blocks, .. bridges], ValueCount = nextValue };
+        return true;
     }
 
     private static bool TryHoistMergedLoads(

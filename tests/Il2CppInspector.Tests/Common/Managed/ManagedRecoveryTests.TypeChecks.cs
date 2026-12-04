@@ -4,7 +4,6 @@ using Il2CppInspector.Managed.Frontends.Wasm;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Managed.Recovery;
 using Il2CppInspector.Managed.Recovery.Types;
-using Il2CppInspector.Reflection;
 
 namespace Il2CppInspector.Tests.Common.Managed;
 
@@ -208,6 +207,56 @@ internal static partial class ManagedRecoveryTests
             "An unguarded object header read still throws on null before testing the class hierarchy"
         );
 
+        var typedMethod = fixture.Methods["Widget.MutateFieldsAndBarriers"];
+        var typedBody = MethodAnalysis.Simplify(fixture.Frontend.Translate(typedMethod).Body).Body;
+        var typedParameters = typedBody.Blocks[0].Parameters;
+        var count = fixture.LayoutType("Demo.Widget").DeclaredFields.Single(f => f.Name == "Count");
+        var unguarded = typedBody with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    typedParameters,
+                    [
+                        .. check.Blocks[1].Instructions[..3],
+                        new IrLoad(5, new(0, 0, 2, 4, false), typedParameters[0], klass),
+                        new IrFieldStore(6, typedParameters[0], [count], typedParameters[1]),
+                        .. check.Blocks[2].Instructions,
+                    ],
+                    new IrReturn(18, [matches])
+                ),
+            ],
+        };
+        var typedCheck = fixture.Recovery.RecoverTranslatedBody(typedMethod, unguarded);
+        var unknownDepth = check with
+        {
+            Blocks = [new(0, parameters, [.. check.Blocks[1].Instructions[..4], .. check.Blocks[2].Instructions], new IrReturn(18, [matches]))],
+        };
+        Check(
+            typedCheck.Status == RecoveryStatus.Complete
+                && !AllInstructions(typedCheck).Any(i => i is IrLoad or IrUnresolvedInstruction)
+                && typedCheck.Body.Body.Blocks[0].Terminator is IrConditionalBranch
+                && typedCheck.Body.Body.Blocks.Any(b => b.Terminator is IrThrowRuntimeException { Kind: RuntimeExceptionKind.NullReference })
+                && fixture.Recovery.RecoverTranslatedBody(method, unknownDepth).Status == RecoveryStatus.Partial,
+            "Static class ancestry proves an omitted hierarchy bound while preserving the null trap before side effects; object alone is insufficient"
+        );
+
+        var guardedTypedBlocks = check.Blocks.Select(b =>
+            b with
+            {
+                Parameters = b.Id == 0 ? typedParameters : b.Parameters,
+                Instructions = [.. b.Instructions.Select(i => IrSemantics.RewriteOperands(i, v => v == instance ? typedParameters[0] : v))],
+                Terminator = IrSemantics.RewriteTerminator(b.Terminator, v => v == instance ? typedParameters[0] : v),
+            }
+        );
+        Check(
+            fixture.Recovery.RecoverTranslatedBody(typedMethod, typedBody with { ValueCount = next, Blocks = [.. guardedTypedBlocks] }).Status
+                == RecoveryStatus.Complete,
+            "An explicit hierarchy depth guard is removed together with its lookup even when the receiver's static ancestry also proves the bound"
+        );
+
         // Branchless hierarchy checks (`IrSelect(matches, instance, 0)` for `as`, and `matches` for `is`) joined at a return block.
         var zeroNull = Value();
         var selectedAs = Value();
@@ -243,6 +292,64 @@ internal static partial class ManagedRecoveryTests
                 && AllInstructions(recoveredIs).OfType<IrTypeCheck>().Single().TargetType.FullName == "Demo.Widget",
             "Branchless IrSelect and boolean equality hierarchy checks recover as IrTypeCheck across join edges"
         );
+        var joinedObject = Value();
+        var joinedDepth = Value();
+        var joinedClass = Value();
+        var joinedTarget = Value();
+        var secondParameters = check
+            .Blocks[1]
+            .Instructions.SelectMany(i => IrSemantics.GetResults(i).AsEnumerable())
+            .ToDictionary(v => v.Id, _ => Value());
+        IrValue Other(IrValue value) => secondParameters.GetValueOrDefault(value.Id, value);
+        var sharedMap = new Dictionary<int, IrValue>
+        {
+            [instance.Id] = joinedObject,
+            [targetDepth.Id] = joinedDepth,
+            [klass.Id] = joinedClass,
+            [target.Id] = joinedTarget,
+        };
+        IrValue Shared(IrValue value) => sharedMap.GetValueOrDefault(value.Id, value);
+        IrMethodBody SharedLookup(bool validSecondBound) =>
+            branchlessAs with
+            {
+                ValueCount = next,
+                Blocks =
+                [
+                    branchlessAs.Blocks[0] with
+                    {
+                        Terminator = new IrConditionalBranch(1, parameters[0], new(1, []), new(4, [])),
+                    },
+                    check.Blocks[1] with
+                    {
+                        Terminator = new IrConditionalBranch(8, enough, new(2, [instance, targetDepth, klass, target]), new(3, [zeroNull])),
+                    },
+                    branchlessAs.Blocks[2] with
+                    {
+                        Parameters = [joinedObject, joinedDepth, joinedClass, joinedTarget],
+                        Instructions = [.. branchlessAs.Blocks[2].Instructions.Select(i => IrSemantics.RewriteOperands(i, Shared))],
+                    },
+                    branchlessAs.Blocks[3],
+                    new(
+                        4,
+                        [],
+                        [.. check.Blocks[1].Instructions.Select(i => IrSemantics.RewriteResults(IrSemantics.RewriteOperands(i, Other), Other))],
+                        new IrConditionalBranch(
+                            8,
+                            Other(enough),
+                            validSecondBound ? new(2, [instance, Other(targetDepth), Other(klass), Other(target)]) : new(3, [zeroNull]),
+                            validSecondBound ? new(3, [zeroNull]) : new(2, [instance, Other(targetDepth), Other(klass), Other(target)])
+                        )
+                    ),
+                ],
+            };
+        var sharedCheck = fixture.Recovery.RecoverTranslatedBody(method, SharedLookup(true));
+        Check(
+            sharedCheck.Status == RecoveryStatus.Complete
+                && AllInstructions(sharedCheck).OfType<IrTypeCheck>().Any()
+                && fixture.Recovery.RecoverTranslatedBody(method, SharedLookup(false)).Status == RecoveryStatus.Partial,
+            "Tail-merged hierarchy checks retain each predecessor's correlated class and depth; an inverted incoming bound stays unresolved"
+        );
+
         var matchValue = Value();
         var fallback = Value();
         RecoveryResult SelectValue(IrValue shallow)
@@ -475,6 +582,25 @@ internal static partial class ManagedRecoveryTests
         var checkedPair = fixture.Recovery.RecoverTranslatedBody(unboxMethod, CheckedUnbox(arg));
         var delayed = CheckedUnbox(arg);
         var success = delayed.Blocks[2];
+        RecoveryResult AlreadyUnboxed(TypeInfo valueType) =>
+            fixture.Recovery.RecoverTranslatedBody(
+                unboxMethod,
+                delayed with
+                {
+                    Blocks = delayed.Blocks.SetItem(
+                        2,
+                        success with
+                        {
+                            Instructions = success.Instructions.SetItem(0, new IrUnbox(9, valueType, arg, false, valueAddress)),
+                        }
+                    ),
+                }
+            );
+        Check(
+            AlreadyUnboxed(fixture.LayoutType("Demo.InnerPair")).Status == RecoveryStatus.Complete
+                && AlreadyUnboxed(fixture.LayoutType("System.Int32")).Status == RecoveryStatus.Partial,
+            "An existing managed unbox consumes its matching native type guard and rejects a different boxed type"
+        );
         var delayedUnbox = fixture.Recovery.RecoverTranslatedBody(
             unboxMethod,
             delayed with

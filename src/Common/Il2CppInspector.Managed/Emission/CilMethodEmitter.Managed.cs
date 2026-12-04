@@ -1,7 +1,6 @@
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 using Il2CppInspector.Managed.Intermediate;
-using Il2CppInspector.Managed.Recovery.Layout;
 using Il2CppInspector.Managed.Recovery.Types;
 using Il2CppInspector.Reflection;
 
@@ -34,6 +33,18 @@ public sealed partial class CilMethodEmitter
                 case IrInitValue iv:
                     EmitAddressOperand(iv.TargetAddress, iv.ValueType, iv.Address);
                     Emit(OpCodes.Initobj, _resolver.ResolveType(iv.ValueType));
+                    break;
+
+                case IrMemoryFill fill:
+                    EmitAddressOperand(fill.TargetAddress, null, fill.Address);
+                    PushValueAs(fill.ByteValue, _module.CorLibTypes.Int32, fill.Address);
+                    PushValueAs(fill.ByteCount, _module.CorLibTypes.UInt32, fill.Address);
+                    Emit(OpCodes.Unaligned, (byte)1);
+                    Emit(OpCodes.Initblk);
+                    break;
+
+                case IrMemoryCopy copy:
+                    EmitMemoryCopy(copy);
                     break;
 
                 case IrFieldStore fs:
@@ -180,7 +191,10 @@ public sealed partial class CilMethodEmitter
 
                 case IrPointerOffset offset:
                 {
-                    TypeSig pointerType = offset.Unmanaged ? _module.CorLibTypes.IntPtr : new ByRefSig(_resolver.ResolveTypeSig(offset.ElementType));
+                    TypeSig pointerType =
+                        offset.Unmanaged ? _module.CorLibTypes.IntPtr
+                        : offset.ElementType.FullName == "System.Void" ? new PtrSig(_module.CorLibTypes.Void)
+                        : new ByRefSig(_resolver.ResolveTypeSig(offset.ElementType));
                     PushValueAs(offset.Pointer, pointerType, offset.Address);
                     PushValue(offset.Offset);
                     Emit(GetManagedType(offset.Offset).Type?.FullName is "System.UIntPtr" or "System.UInt64" ? OpCodes.Conv_U : OpCodes.Conv_I);
@@ -708,6 +722,73 @@ public sealed partial class CilMethodEmitter
                 return;
 
             CoerceStackTop(actualSig, _resolver.ResolveTypeSig(declaringType), address);
+        }
+
+        private void EmitMemoryCopy(IrMemoryCopy copy)
+        {
+            // Keep managed interior pointers in byref locals across loop safepoints.
+            // Address comparisons are transient; cpblk cannot implement overlapping ranges.
+            var destination = RentScratchLocal(PushValue(copy.TargetAddress));
+            Emit(OpCodes.Stloc, destination);
+            var source = RentScratchLocal(PushValue(copy.SourceAddress));
+            Emit(OpCodes.Stloc, source);
+            var count = RentScratchLocal(_module.CorLibTypes.UInt32);
+            PushValueAs(copy.ByteCount, count.Type, copy.Address);
+            Emit(OpCodes.Stloc, count);
+            var index = RentScratchLocal(_module.CorLibTypes.UInt32);
+            var forward = OpCodes.Nop.ToInstruction();
+            var backwardLoop = OpCodes.Nop.ToInstruction();
+            var forwardLoop = OpCodes.Nop.ToInstruction();
+            var done = OpCodes.Nop.ToInstruction();
+            Emit(OpCodes.Ldloc, count);
+            Emit(OpCodes.Brfalse, done);
+            Emit(OpCodes.Ldloc, destination);
+            Emit(OpCodes.Conv_U);
+            Emit(OpCodes.Ldloc, source);
+            Emit(OpCodes.Conv_U);
+            Emit(OpCodes.Ble_Un, forward);
+            Emit(OpCodes.Ldloc, count);
+            Emit(OpCodes.Stloc, index);
+            _code.Add(backwardLoop);
+            Emit(OpCodes.Ldloc, index);
+            EmitLdcI4(1);
+            Emit(OpCodes.Sub);
+            Emit(OpCodes.Stloc, index);
+            CopyByte();
+            Emit(OpCodes.Ldloc, index);
+            Emit(OpCodes.Brtrue, backwardLoop);
+            Emit(OpCodes.Br, done);
+            _code.Add(forward);
+            EmitLdcI4(0);
+            Emit(OpCodes.Stloc, index);
+            _code.Add(forwardLoop);
+            CopyByte();
+            Emit(OpCodes.Ldloc, index);
+            EmitLdcI4(1);
+            Emit(OpCodes.Add);
+            Emit(OpCodes.Stloc, index);
+            Emit(OpCodes.Ldloc, index);
+            Emit(OpCodes.Ldloc, count);
+            Emit(OpCodes.Blt_Un, forwardLoop);
+            _code.Add(done);
+            ReleaseScratchLocal(index);
+            ReleaseScratchLocal(count);
+            ReleaseScratchLocal(source);
+            ReleaseScratchLocal(destination);
+
+            void CopyByte()
+            {
+                Emit(OpCodes.Ldloc, destination);
+                Emit(OpCodes.Ldloc, index);
+                Emit(OpCodes.Conv_U);
+                Emit(OpCodes.Add);
+                Emit(OpCodes.Ldloc, source);
+                Emit(OpCodes.Ldloc, index);
+                Emit(OpCodes.Conv_U);
+                Emit(OpCodes.Add);
+                Emit(OpCodes.Ldind_U1);
+                Emit(OpCodes.Stind_I1);
+            }
         }
 
         private void EmitAddressOperand(IrValue operand, TypeInfo elementType, ulong address)

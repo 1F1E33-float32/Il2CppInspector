@@ -19,7 +19,8 @@ public static class ManagedTypePropagation
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
         AbiMethodSignature nativeSignature = null,
-        ImmutableArray<ManagedParameter> managedParameters = default
+        ImmutableArray<ManagedParameter> managedParameters = default,
+        ImmutableArray<ManagedValueType> entryTypes = default
     )
     {
         ArgumentNullException.ThrowIfNull(body);
@@ -37,6 +38,8 @@ public static class ManagedTypePropagation
         var cfg = new ControlFlowGraph(normalizedBody);
 
         SeedEntryParameters(normalizedBody, currentMethod, layout, nativeSignature, managedParameters, types);
+        for (var i = 0; !entryTypes.IsDefault && i < entryTypes.Length && i < normalizedBody.Blocks[0].Parameters.Length; i++)
+            Update(types, normalizedBody.Blocks[0].Parameters[i], entryTypes[i]);
 
         const int maxIterations = 24;
         var hints = layout.HelperHints;
@@ -58,7 +61,7 @@ public static class ManagedTypePropagation
                             if (!cfg.IsReachable(pred.SourceBlockId))
                                 continue;
                             var arg = pred.Edge.Arguments[p];
-                            joined = ManagedValueType.Join(joined, Get(types, arg), layout.SystemObjectType);
+                            joined = JoinNativeValues(joined, Get(types, arg), paramVal.Type, layout);
                         }
                         changed |= Update(types, paramVal, joined);
                     }
@@ -233,7 +236,7 @@ public static class ManagedTypePropagation
                 return Update(types, res, c.Method is MethodInfo mi ? ClassifyLoadedType(mi.ReturnType) : ManagedValueType.Unresolved);
 
             case IrSelect s:
-                var joined = ManagedValueType.Join(Get(types, s.WhenTrue), Get(types, s.WhenFalse), layout.SystemObjectType);
+                var joined = JoinNativeValues(Get(types, s.WhenTrue), Get(types, s.WhenFalse), s.Result.Type, layout);
                 return Update(types, s.Result, joined);
 
             case IrNumeric n:
@@ -257,6 +260,48 @@ public static class ManagedTypePropagation
         }
     }
 
+    internal static ManagedValueType JoinNativeValues(ManagedValueType left, ManagedValueType right, IrType nativeType, Il2CppRuntimeLayout layout)
+    {
+        var joined = ManagedValueType.Join(left, right, layout.SystemObjectType);
+        if (joined.Kind != ManagedValueKind.Conflict || nativeType is not (IrType.Int32 or IrType.Int64))
+            return joined;
+        if (right.Kind == ManagedValueKind.Value)
+            (left, right) = (right, left);
+        if (
+            left is not { Kind: ManagedValueKind.Value, Type: { ContainsGenericParameters: false } wrapper }
+            || right.Kind is not (ManagedValueKind.Scalar or ManagedValueKind.ObjectReference or ManagedValueKind.ByRef)
+            || layout.GetValueStorageSize(wrapper) != (nativeType == IrType.Int64 ? 8 : 4)
+        )
+            return joined;
+        var type = wrapper;
+        for (var depth = 0; depth < 8 && Il2CppRuntimeLayout.IsStructAggregate(type); depth++)
+        {
+            var fields = type.DeclaredFields.Where(static f => !f.IsStatic).Take(2).ToArray();
+            if (
+                fields is not [var field]
+                || Il2CppRuntimeLayout.IsExplicitLayout(type)
+                || !layout.TryGetInstanceFieldChainOffset(type, [field], out var offset)
+                || offset != 0
+                || layout.GetValueStorageSize(type) != layout.GetValueStorageSize(field.FieldType)
+            )
+                return joined;
+            type = field.FieldType;
+        }
+        var representation = ClassifyLoadedType(type);
+        if (representation.Kind != right.Kind)
+            return joined;
+        if (representation.Type == right.Type)
+            return ManagedValueType.Value(wrapper);
+        if (
+            representation.Kind == ManagedValueKind.ObjectReference
+            && ManagedValueType.IsAssignableToClassOrInterface(right.Type, representation.Type)
+        )
+            return ManagedValueType.Value(wrapper);
+        if (representation.Kind == ManagedValueKind.Scalar && type.IsEnum && type.GetEnumUnderlyingType() == right.Type)
+            return ManagedValueType.Value(wrapper);
+        return joined;
+    }
+
     internal static bool IsArrayIndex(IrValue array, IrValue index, ReadOnlySpan<ManagedValueType> types) =>
         (uint)array.Id < (uint)types.Length
         && (uint)index.Id < (uint)types.Length
@@ -267,6 +312,8 @@ public static class ManagedTypePropagation
 
     private static ManagedValueType InferNumericType(IrNumeric numeric, Il2CppRuntimeLayout layout, DefUseIndex defUse, ManagedValueType[] types)
     {
+        if (TryGetPrimitivePointerOffset(numeric, types, out _, out _, out var referent))
+            return ManagedValueType.ByRef(referent);
         if (numeric.Operation is IrNumericOperation.Add or IrNumericOperation.Subtract && numeric.Result.Type is IrType.Int32 or IrType.Int64)
         {
             var left = Get(types, numeric.Inputs[0]);
@@ -375,7 +422,12 @@ public static class ManagedTypePropagation
                 )
                 {
                     var stride = layout.GetArrayElementStride(arrayType.ElementType);
-                    if (stride > 0 && addr.Scale % stride == 0 && addr.Offset == layout.ArrayHeaderSize)
+                    if (
+                        stride > 0
+                        && addr.Scale % stride == 0
+                        && addr.Offset >= layout.ArrayHeaderSize
+                        && (addr.Offset - layout.ArrayHeaderSize) % stride == 0
+                    )
                         return ManagedValueType.ByRef(arrayType.ElementType);
                 }
             }
@@ -402,6 +454,54 @@ public static class ManagedTypePropagation
         return ManagedValueType.Scalar(PrimitiveForIrType(numeric.Result.Type, layout));
     }
 
+    internal static bool TryGetPrimitivePointerOffset(
+        IrNumeric numeric,
+        ReadOnlySpan<ManagedValueType> types,
+        out IrValue pointer,
+        out IrValue offset,
+        out TypeInfo element
+    )
+    {
+        pointer = offset = default;
+        element = null;
+        if (
+            numeric.Operation is not (IrNumericOperation.Add or IrNumericOperation.Subtract)
+            || numeric.Inputs is not [var left, var right]
+            || numeric.Result.Type is not (IrType.Int32 or IrType.Int64)
+        )
+            return false;
+        if (numeric.Operation == IrNumericOperation.Add && types[right.Id].Kind == ManagedValueKind.ByRef)
+            (left, right) = (right, left);
+        if (
+            types[left.Id] is not { Kind: ManagedValueKind.ByRef, Type: { } type }
+            || type.FullName
+                is not (
+                    "System.Void"
+                    or "System.Byte"
+                    or "System.SByte"
+                    or "System.Int16"
+                    or "System.UInt16"
+                    or "System.Char"
+                    or "System.Int32"
+                    or "System.UInt32"
+                    or "System.Int64"
+                    or "System.UInt64"
+                    or "System.Single"
+                    or "System.Double"
+                )
+            || types[right.Id]
+                is not { Kind: ManagedValueKind.ZeroConstant }
+                    and not { Kind: ManagedValueKind.Scalar, Type.FullName: "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" }
+            || left.Type != numeric.Result.Type
+            || right.Type != numeric.Result.Type
+        )
+            return false;
+        pointer = left;
+        offset = right;
+        element = type;
+        return true;
+    }
+
     private static ManagedValueType InferNativeLoadType(
         IrLoad load,
         Il2CppRuntimeLayout layout,
@@ -414,7 +514,8 @@ public static class ManagedTypePropagation
 
         // 1. Constant metadata-usage global load (*&TypeInfo, *&MethodInfo, *&StringLiteral, *&FieldInfo).
         if (
-            constants.TryGetValue(load.Pointer.Id, out var baseConst)
+            load.Access.MemoryIndex == 0
+            && constants.TryGetValue(load.Pointer.Id, out var baseConst)
             && width == layout.PointerSize
             && layout.TryGetMetadataUsage(baseConst + load.Access.Offset, out var usage)
         )
@@ -427,7 +528,8 @@ public static class ManagedTypePropagation
             isUnscaledIndex: (array, index) => IsArrayIndex(array, index, types)
         );
         if (
-            addr.IsConstant
+            load.Access.MemoryIndex == 0
+            && addr.IsConstant
             && addr.Offset > 0
             && width == layout.PointerSize
             && layout.TryGetMetadataUsage((ulong)addr.Offset, out var decomposedUsage)
@@ -564,6 +666,8 @@ public static class ManagedTypePropagation
                     || (totalOffset == layout.MethodVirtualCodeOffset && layout.MethodVirtualCodeOffset >= 0)
                 )
                     return new(ManagedValueKind.MethodCodePointer, Method: baseType.Method);
+                if (totalOffset == layout.MethodInvokerOffset && layout.MethodInvokerOffset >= 0)
+                    return new(ManagedValueKind.MethodInvokerPointer, Method: baseType.Method);
                 if (totalOffset == layout.MethodRgctxDataOffset && layout.MethodRgctxDataOffset >= 0)
                     return ManagedValueType.RgctxPointer(baseType.Method.DeclaringType, baseType.Method);
                 if (totalOffset == layout.MethodKlassOffset && layout.MethodKlassOffset >= 0)
@@ -867,6 +971,42 @@ public static class ManagedTypePropagation
                 {
                     return subst is not null ? RebindOrLiftCallee(concrete, call, frontend, types, subst) : concrete;
                 }
+                if (subst is not null && concrete.DeclaringType.IsInterface)
+                {
+                    // A constrained RGCTX entry names the interface contract even
+                    // when the compiled call targets a concrete implementation.
+                    // Prove the receiver, native signature and interface vtable
+                    // mapping before restoring constrained dispatch on the open T.
+                    foreach (var candidate in call.Target.ManagedMethods)
+                    {
+                        if (
+                            candidate.IsStatic
+                            || subst.LiftConcreteType(candidate.DeclaringType) is not { IsGenericParameter: true } parameter
+                            || !frontend.TryDescribeCallSignature(candidate, out var abi)
+                            || !abi.Parameters.Select(static p => p.NativeType).SequenceEqual(call.Signature.Parameters)
+                            || (
+                                abi.NativeReturnType is { } resultType
+                                    ? !call.Signature.Results.SequenceEqual([resultType])
+                                    : !call.Signature.Results.IsEmpty
+                            )
+                        )
+                            continue;
+                        var thisIndex = abi.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0;
+                        if (
+                            thisIndex >= call.Arguments.Length
+                            || (uint)call.Arguments[thisIndex].Id >= (uint)types.Length
+                            || types[call.Arguments[thisIndex].Id].Type != parameter
+                        )
+                            continue;
+                        var lifted = RebindOrLiftCallee(candidate, call, frontend, types, subst);
+                        if (
+                            lifted.RootDefinition == concrete.RootDefinition
+                            && Il2CppRuntimeLayout.TypesMatch(lifted.DeclaringType, concrete.DeclaringType)
+                            && lifted.GetGenericArguments().SequenceEqual(concrete.GetGenericArguments())
+                        )
+                            return lifted;
+                    }
+                }
             }
         }
 
@@ -887,7 +1027,7 @@ public static class ManagedTypePropagation
             && frontend.TryDescribeCallSignature(call.Target.ManagedMethods[0], out var protoSig)
         )
         {
-            var thisIdx = protoSig.UsesReturnBuffer ? 1 : 0;
+            var thisIdx = protoSig.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0;
             if ((uint)thisIdx < (uint)call.Arguments.Length)
             {
                 var thisArg = call.Arguments[thisIdx];
@@ -922,7 +1062,7 @@ public static class ManagedTypePropagation
             var firstCandidate = call.Target.ManagedMethods[0];
             if (!frontend.TryDescribeCallSignature(firstCandidate, out var signature))
                 return null;
-            var thisIndex = signature.UsesReturnBuffer ? 1 : 0;
+            var thisIndex = signature.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0;
             if ((uint)thisIndex >= (uint)call.Arguments.Length || (uint)call.Arguments[thisIndex].Id >= (uint)types.Length)
                 return null;
             var receiverType = types[call.Arguments[thisIndex].Id].Type;
@@ -1090,7 +1230,7 @@ public static class ManagedTypePropagation
             && frontend.TryDescribeCallSignature(callee, out var sig)
         )
         {
-            var thisIdx = sig.UsesReturnBuffer ? 1 : 0;
+            var thisIdx = sig.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0;
             if (
                 (uint)thisIdx < (uint)call.Arguments.Length
                 && (uint)call.Arguments[thisIdx].Id < (uint)types.Length
@@ -1237,6 +1377,7 @@ public static class ManagedTypePropagation
             MetadataUsageKind.Il2CppType => ManagedValueType.TypeHandlePointer(usage.Type),
             MetadataUsageKind.Method => ManagedValueType.MethodPointer(usage.Method),
             MetadataUsageKind.Field => ManagedValueType.FieldPointer(usage.Field),
+            MetadataUsageKind.FieldRva when usage.Field is { IsStatic: true, HasFieldRVA: true } field => ManagedValueType.ByRef(field.FieldType),
             MetadataUsageKind.StringLiteral => ManagedValueType.ObjectReference(layout.SystemStringType),
             _ => ManagedValueType.Scalar(PrimitiveForIrType(fallbackIrType, layout)),
         };

@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
+using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Analysis.DataFlow;
 using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Frontends;
@@ -26,6 +27,51 @@ internal static partial class MemoryAndCallRecoverer
         var defUse = new DefUseIndex(normalizedBody);
         var defs = GuardAndHelperRewriter.BuildInstructionMap(normalizedBody);
         var constants = ManagedTypePropagation.BuildConstantMap(normalizedBody);
+        KnownBitsAnalysis knownBits = null;
+        Dictionary<int, IrValue> projections = null;
+        foreach (var block in normalizedBody.Blocks)
+        foreach (var instruction in block.Instructions)
+        {
+            if (
+                instruction is not IrNumeric { Operation: IrNumericOperation.Wrap, Inputs: [var packed], Result.Type: IrType.Int32 } truncation
+                || !TryGetPackedWords(packed, defs, constants, out var low, out _)
+            )
+                continue;
+            (projections ??= [])[truncation.Result.Id] = low;
+        }
+        if (projections is not null)
+        {
+            // Inlined aggregate operations may expose this projection after the
+            // native simplifier has run. Reuse the original low-word SSA value so
+            // a byref or native pointer does not become an untyped integer.
+            IrValue Map(IrValue value)
+            {
+                while (projections.TryGetValue(value.Id, out var low))
+                    value = low;
+                return value;
+            }
+            var projected = normalizedBody with
+            {
+                Blocks =
+                [
+                    .. normalizedBody.Blocks.Select(b =>
+                        b with
+                        {
+                            Instructions =
+                            [
+                                .. b
+                                    .Instructions.Where(i => i is not IrNumeric numeric || !projections.ContainsKey(numeric.Result.Id))
+                                    .Select(i => IrSemantics.RewriteOperands(i, Map)),
+                            ],
+                            Terminator = IrSemantics.RewriteTerminator(b.Terminator, Map),
+                        }
+                    ),
+                ],
+            };
+            return (projected, true);
+        }
+        if (TryRecoverInvokerCall(normalizedBody, frontend, layout, valueTypes, defs, defUse, constants, out var invoked))
+            return (invoked, true);
         if (TryRecoverGenericVirtualDispatch(normalizedBody, frontend, layout, valueTypes, defs, defUse, constants, ref nextId, out var virtualCall))
             return (virtualCall, true);
         var changed = false;
@@ -39,11 +85,36 @@ internal static partial class MemoryAndCallRecoverer
                 var inst = block.Instructions[index];
                 switch (inst)
                 {
-                    case IrStore first
-                        when index + 1 < block.Instructions.Length
-                            && block.Instructions[index + 1] is IrStore second
-                            && TryClearOverlappingFields(first, second, constants, layout, valueTypes, ref nextId, insts):
-                        index++;
+                    case IrLoad fixedLoad
+                        when TryRecoverFixedBufferAccess(
+                            fixedLoad,
+                            fixedLoad.Access,
+                            fixedLoad.Pointer,
+                            defUse,
+                            layout,
+                            valueTypes,
+                            ref nextId,
+                            insts
+                        ):
+                    case IrStore fixedStore
+                        when TryRecoverFixedBufferAccess(
+                            fixedStore,
+                            fixedStore.Access,
+                            fixedStore.Pointer,
+                            defUse,
+                            layout,
+                            valueTypes,
+                            ref nextId,
+                            insts
+                        ):
+                        changed = true;
+                        continue;
+                    case IrStore store when IsOverwrittenStore(block, index, store, constants, defUse, layout, valueTypes):
+                        changed = true;
+                        continue;
+                    case IrStore
+                        when TryClearOverlappingFields(block, index, constants, defUse, layout, valueTypes, ref nextId, insts, out var consumed):
+                        index += consumed - 1;
                         changed = true;
                         continue;
                     case IrLoad { Access.Width: 4, Result.Type: IrType.Int64 } widenedLoad
@@ -78,11 +149,19 @@ internal static partial class MemoryAndCallRecoverer
                         changed = true;
                         continue;
 
-                    case IrLoad load when TryRecoverLoad(load, defs, constants, defUse, layout, valueTypes, ref nextId, insts):
+                    case IrLoad load when TryRecoverStringLoad(load, defUse, layout, valueTypes, ref nextId, insts):
                         changed = true;
                         continue;
 
-                    case IrLoad load when TryRecoverWideByteArrayLoad(load, defUse, layout, valueTypes, ref nextId, insts):
+                    case IrLoad load when TryRecoverLoad(load, defs, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrLoad load when TryRecoverWidePrimitiveArrayLoad(load, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrLoad load when TryRecoverNarrowArrayLoad(load, defUse, layout, valueTypes, ref nextId, insts):
                         changed = true;
                         continue;
 
@@ -128,7 +207,16 @@ internal static partial class MemoryAndCallRecoverer
                         changed = true;
                         continue;
 
+                    case IrStore store when TryRecoverPackedWordStore(store, defs, constants, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
                     case IrStore store when TryRecoverPackedConstantStore(store, constants, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrStore store
+                        when TryRecoverOverlappingZeroStore(block, index, store, constants, defUse, layout, valueTypes, ref nextId, insts):
                         changed = true;
                         continue;
 
@@ -146,7 +234,8 @@ internal static partial class MemoryAndCallRecoverer
                             layout,
                             valueTypes,
                             ref nextId,
-                            insts
+                            insts,
+                            getKnownBits: () => knownBits ??= KnownBitsAnalysis.Analyze(new ControlFlowGraph(normalizedBody))
                         ):
                         changed = true;
                         continue;
@@ -155,26 +244,67 @@ internal static partial class MemoryAndCallRecoverer
                         changed = true;
                         continue;
 
+                    case IrStore store when TrySplitConstantScalarStore(store, constants, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
                     case IrStore store
-                        when TryRecoverUnmanagedAccess(
-                            store.Address,
-                            store.Access,
-                            store.Pointer,
-                            store.Value.Type,
-                            defUse,
-                            layout,
-                            valueTypes,
-                            ref nextId,
-                            insts,
-                            out var storePointer,
-                            out var storeType
-                        ):
-                        insts.Add(new IrIndirectStore(store.Address, storePointer, storeType, store.Value));
+                        when (
+                            GetType(valueTypes, store.Value).Kind is not (ManagedValueKind.ObjectReference or ManagedValueKind.Null)
+                            || (
+                                GetType(valueTypes, store.Value).Type is { ContainsGenericParameters: false }
+                                || GetType(valueTypes, store.Value).Type is { IsGenericParameter: true } referenceParameter
+                                    && (
+                                        referenceParameter.GenericParameterAttributes
+                                        & System.Reflection.GenericParameterAttributes.ReferenceTypeConstraint
+                                    ) != 0
+                            )
+                                && store.Access.Width == layout.PointerSize
+                            || GetType(valueTypes, store.Value).Type is { IsGenericParameter: true } genericStored
+                                && layout.GetValueStorageSize(genericStored) == store.Access.Width
+                                && store.Access.Offset == 0
+                                && defUse.GetDefinition(store.Pointer).Kind == ValueDefinitionKind.EntryParameter
+                        )
+                            && TryRecoverUnmanagedAccess(
+                                store.Address,
+                                store.Access,
+                                store.Pointer,
+                                store.Value.Type,
+                                defUse,
+                                layout,
+                                valueTypes,
+                                ref nextId,
+                                insts,
+                                out var storePointer,
+                                out var storeType
+                            ):
+                        var stored = GetType(valueTypes, store.Value);
+                        // Preserve complete references and generic values as typed
+                        // stores; integer coercion would truncate pointers and omit
+                        // the CLR write barrier. Partial reference writes stay native.
+                        insts.Add(
+                            new IrIndirectStore(
+                                store.Address,
+                                storePointer,
+                                stored.Kind is ManagedValueKind.ObjectReference or ManagedValueKind.Null ? stored.Type : storeType,
+                                store.Value
+                            )
+                        );
                         changed = true;
                         continue;
 
                     case IrDirectCall dcall
                         when TryRecoverDirectCall(dcall, defs, constants, defUse, frontend, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrLoad load
+                        when TryRecoverStructArrayAddress(load, load.Access, load.Pointer, defUse, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrStore store
+                        when TryRecoverStructArrayAddress(store, store.Access, store.Pointer, defUse, layout, valueTypes, ref nextId, insts):
                         changed = true;
                         continue;
 
@@ -188,6 +318,28 @@ internal static partial class MemoryAndCallRecoverer
                         continue;
 
                     case IrNumeric num when TryRecoverPackedFieldExtraction(num, defs, constants, layout, valueTypes, ref nextId, insts):
+                        changed = true;
+                        continue;
+
+                    case IrNumeric num
+                        when ManagedTypePropagation.TryGetPrimitivePointerOffset(
+                            num,
+                            valueTypes.AsSpan(),
+                            out var pointer,
+                            out var byteOffset,
+                            out var pointedElement
+                        ):
+                        insts.Add(
+                            new IrPointerOffset(
+                                num.Address,
+                                pointer,
+                                byteOffset,
+                                pointedElement,
+                                true,
+                                num.Operation == IrNumericOperation.Subtract,
+                                num.Result
+                            )
+                        );
                         changed = true;
                         continue;
 
@@ -352,10 +504,13 @@ internal static partial class MemoryAndCallRecoverer
         ImmutableArray<ManagedValueType> types,
         ref int nextId,
         ImmutableArray<IrInstruction>.Builder instructions,
-        bool preserveCopy = false
+        bool preserveCopy = false,
+        Func<KnownBitsAnalysis> getKnownBits = null
     )
     {
-        var carrierType = access.Width == 8 ? IrType.Int64 : IrType.Int32;
+        // i64.store16/store32 truncate the carrier only at the memory boundary.
+        // Keep its width while projecting fields, then wrap each stored part.
+        var carrierType = access.Width == 8 || instruction is IrStore && value.Type == IrType.Int64 ? IrType.Int64 : IrType.Int32;
         var floatCarrierType =
             access.Width == 8 ? IrType.Float64
             : access.Width == 4 ? IrType.Float32
@@ -415,6 +570,7 @@ internal static partial class MemoryAndCallRecoverer
         var isStatic = receiverType.Kind == ManagedValueKind.StaticFieldsPointer;
         var isValueAddress = receiverType.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress or ManagedValueKind.Value;
         var fields = new List<(ImmutableArray<FieldInfo> Chain, int Offset, int Width, IrType NativeType)>();
+        var paddingMask = 0UL;
         for (var part = 0; part < access.Width; )
         {
             var found = false;
@@ -432,8 +588,14 @@ internal static partial class MemoryAndCallRecoverer
                     fieldType = fieldType.GetEnumUnderlyingType();
                 var nativeType = fieldType.FullName switch
                 {
-                    "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Int32" or "System.UInt32" =>
-                        IrType.Int32,
+                    "System.Boolean"
+                    or "System.Byte"
+                    or "System.SByte"
+                    or "System.Int16"
+                    or "System.UInt16"
+                    or "System.Char"
+                    or "System.Int32"
+                    or "System.UInt32" => IrType.Int32,
                     "System.Int64" or "System.UInt64" => IrType.Int64,
                     "System.Single" => IrType.Float32,
                     "System.Double" => IrType.Float64,
@@ -446,11 +608,30 @@ internal static partial class MemoryAndCallRecoverer
                 found = true;
                 break;
             }
-            // Do not reinterpret references, padding or overlapping/incomplete
-            // layouts as scalar bits. Only exact scalar field coverage is lifted.
             if (!found)
-                return false;
+            {
+                // Stores may cover sequential padding as well as scalar fields.
+                // Loads must still account for every bit that native code observes.
+                if (
+                    instruction is not IrStore
+                    || defUse.GetDefinition(value).Instruction is IrLoad
+                    || !layout.IsPurePaddingRange(receiverType.Type, isStatic, isValueAddress, offset + part, 1, receiverType.Flag)
+                )
+                    return false;
+                paddingMask |= 0xFFUL << (part * 8);
+                part++;
+            }
         }
+        if (fields.Count == 0)
+            return false;
+        // A widened Boolean write may include adjacent alignment bytes. Retain
+        // the actual flag bits and discard padding only when those bits are zero.
+        if (
+            paddingMask != 0
+            && fields.Any(static f => f.Chain[^1].FieldType.FullName == "System.Boolean")
+            && (getKnownBits is null || (getKnownBits().GetKnownBits(value).KnownZero & paddingMask) != paddingMask)
+        )
+            return false;
         if (preserveCopy && fields.Any(static f => f.Width != 4))
             return false;
         List<(ImmutableArray<FieldInfo> Chain, int Offset, int Width, IrType NativeType)> sourceFields = null;
@@ -671,7 +852,6 @@ internal static partial class MemoryAndCallRecoverer
     private static bool TryRecoverLoad(
         IrLoad load,
         Dictionary<int, IrInstruction> defs,
-        Dictionary<int, ulong> constants,
         DefUseIndex defUse,
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> valueTypes,
@@ -680,17 +860,6 @@ internal static partial class MemoryAndCallRecoverer
     )
     {
         var width = load.Access.Width;
-
-        // 1. String literal metadata usage (*&StringLiteral_t).
-        if (constants.TryGetValue(load.Pointer.Id, out var constAddr))
-        {
-            var va = constAddr + load.Access.Offset;
-            if (width == layout.PointerSize && layout.TryGetMetadataUsage(va, out var usage) && usage.Kind == MetadataUsageKind.StringLiteral)
-            {
-                insts.Add(new IrStringLiteral(load.Address, usage.StringValue, load.Result));
-                return true;
-            }
-        }
 
         var addr = AddressAnalysis.DecomposeMemoryAccess(
             load.Access,
@@ -701,13 +870,23 @@ internal static partial class MemoryAndCallRecoverer
         if (
             addr.IsConstant
             && addr.Offset > 0
+            && load.Access.MemoryIndex == 0
             && width == layout.PointerSize
             && layout.TryGetMetadataUsage((ulong)addr.Offset, out var decomposedUsage)
-            && decomposedUsage.Kind == MetadataUsageKind.StringLiteral
         )
         {
-            insts.Add(new IrStringLiteral(load.Address, decomposedUsage.StringValue, load.Result));
-            return true;
+            if (decomposedUsage.Kind == MetadataUsageKind.StringLiteral)
+            {
+                insts.Add(new IrStringLiteral(load.Address, decomposedUsage.StringValue, load.Result));
+                return true;
+            }
+            if (decomposedUsage is { Kind: MetadataUsageKind.FieldRva, Field: { IsStatic: true, HasFieldRVA: true } field })
+            {
+                // IL2CPP's FieldRva usage stores the initialized field's data
+                // address. FieldInfo usages instead name runtime field metadata.
+                insts.Add(new IrStaticFieldAddress(load.Address, [field], load.Result));
+                return true;
+            }
         }
 
         if (addr.Base is not { } baseVal)
@@ -974,16 +1153,37 @@ internal static partial class MemoryAndCallRecoverer
             && baseType
                 is { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type.IsValueType: true }
                     or { Kind: ManagedValueKind.ObjectReference, Type.IsValueType: false }
-            && TryGetPackedWords(store.Value, defs, constants, out var low, out var high)
+            && TryGetPackedWord(store.Value, 0, defs, constants, out var lowWord, 0)
+            && lowWord.Bits is null
+            && TryGetPackedWord(store.Value, 1, defs, constants, out var highWord, 0)
         )
         {
+            var low = lowWord.Source;
+            var high = highWord.Source;
             if (
                 totalOffset == 0
                 && baseType.Type.IsValueType
-                && TryCreateSpanFromWords(store.Address, baseVal, baseType.Type, low, high, valueTypes, layout, caller, insts)
+                && TryCreateSpanFromWords(
+                    store.Address,
+                    baseVal,
+                    baseType.Type,
+                    low,
+                    high,
+                    valueTypes,
+                    layout,
+                    caller,
+                    defUse,
+                    ref nextId,
+                    insts,
+                    highWord.Bits
+                )
             )
                 return true;
-            if (ReferenceField(low, totalOffset, out var lowFields) && ReferenceField(high, totalOffset + 4, out var highFields))
+            if (
+                highWord.Bits is null
+                && ReferenceField(low, totalOffset, out var lowFields)
+                && ReferenceField(high, totalOffset + 4, out var highFields)
+            )
             {
                 insts.Add(new IrFieldStore(store.Address, baseVal, lowFields, low));
                 insts.Add(new IrFieldStore(store.Address, baseVal, highFields, high));
@@ -1173,12 +1373,6 @@ internal static partial class MemoryAndCallRecoverer
                     insts.Add(new IrInitValue(store.Address, baseVal, baseType.Type));
                     return true;
                 }
-                if (layout.TryResolveInstanceFieldChain(baseType.Type, true, totalOffset, width, null, out var refChain))
-                {
-                    var val = CoerceStoredValue(store.Address, store.Value, refChain[^1].FieldType, valueTypes, ref nextId, insts);
-                    insts.Add(new IrFieldStore(store.Address, baseVal, refChain, val));
-                    return true;
-                }
                 if (
                     totalOffset == 0
                     && width == layout.GetValueStorageSize(baseType.Type)
@@ -1187,6 +1381,23 @@ internal static partial class MemoryAndCallRecoverer
                 )
                 {
                     insts.Add(new IrIndirectStore(store.Address, baseVal, baseType.Type, store.Value));
+                    return true;
+                }
+                var storedFieldType =
+                    GetType(valueTypes, store.Value) is { Kind: ManagedValueKind.Value, Type: { } aggregate }
+                    && layout.GetValueStorageSize(aggregate) == width
+                        ? aggregate
+                        : null;
+                if (layout.TryResolveInstanceFieldChain(baseType.Type, true, totalOffset, width, storedFieldType, out var refChain))
+                {
+                    if (
+                        refChain[^1].FieldType is { IsValueType: false, IsPointer: false, IsByRef: false, IsGenericParameter: false }
+                        && GetType(valueTypes, store.Value).Kind
+                            is not (ManagedValueKind.ObjectReference or ManagedValueKind.Null or ManagedValueKind.ZeroConstant)
+                    )
+                        return false;
+                    var val = CoerceStoredValue(store.Address, store.Value, refChain[^1].FieldType, valueTypes, ref nextId, insts);
+                    insts.Add(new IrFieldStore(store.Address, baseVal, refChain, val));
                     return true;
                 }
                 if (
@@ -1255,7 +1466,10 @@ internal static partial class MemoryAndCallRecoverer
         ImmutableArray<ManagedValueType> types,
         Il2CppRuntimeLayout layout,
         MethodBase caller,
-        ImmutableArray<IrInstruction>.Builder instructions
+        DefUseIndex definitions,
+        ref int nextId,
+        ImmutableArray<IrInstruction>.Builder instructions,
+        uint? lengthBits = null
     )
     {
         if (
@@ -1265,10 +1479,10 @@ internal static partial class MemoryAndCallRecoverer
             || layout.GetValueStorageSize(span) != 8
             || span.GetGenericArguments() is not [var element]
             || GetType(types, pointer) is not { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: var pointed }
-            || pointed != element
-            || GetType(types, length)
-                is not { Kind: ManagedValueKind.Scalar, Type.FullName: "System.Int32" or "System.UInt32" }
-                    and not { Kind: ManagedValueKind.ZeroConstant }
+            || lengthBits is null
+                && GetType(types, length)
+                    is not { Kind: ManagedValueKind.Scalar, Type.FullName: "System.Int32" or "System.UInt32" }
+                        and not { Kind: ManagedValueKind.ZeroConstant }
             || !layout.TryResolveInstanceFieldChain(span, true, 0, 4, null, out var ptrFields)
             || ptrFields
                 is not [{ Name: "_pointer", FieldType: { IsGenericType: true } reference }, { Name: "_value", FieldType.FullName: "System.IntPtr" }]
@@ -1280,6 +1494,28 @@ internal static partial class MemoryAndCallRecoverer
             || lenFields is not [{ Name: "_length", FieldType.FullName: "System.Int32" }]
         )
             return false;
+        ImmutableArray<FieldInfo> bufferFields = [];
+        if (pointed != element)
+        {
+            var elementSize = layout.GetValueStorageSize(element);
+            if (
+                lengthBits is not { } count
+                || elementSize <= 0
+                || (long)count * elementSize > layout.GetValueStorageSize(pointed)
+                || !layout.TryResolveFixedBufferElement(
+                    pointed,
+                    false,
+                    true,
+                    0,
+                    (int)Math.Max(elementSize, (long)count * elementSize),
+                    out bufferFields,
+                    out var byteOffset
+                )
+                || byteOffset != 0
+                || bufferFields[^1].FieldType != element
+            )
+                return false;
+        }
         foreach (var ctor in span.DeclaredConstructors)
         {
             if (
@@ -1293,53 +1529,164 @@ internal static partial class MemoryAndCallRecoverer
                 continue;
             // Keep the GC-tracked byref as the constructor operand. Encoding it in
             // a CLR integer would lose its identity if the backing object moves.
-            instructions.Add(new IrManagedCall(address, IrManagedCallKind.DirectInstance, ctor, destination, [pointer, length], null, false));
+            instructions.Add(
+                new IrManagedCall(
+                    address,
+                    IrManagedCallKind.DirectInstance,
+                    ctor,
+                    destination,
+                    [GetPointer(ref nextId), GetLength(ref nextId)],
+                    null,
+                    false
+                )
+            );
             return true;
         }
-        return false;
+        // Inlining can cross the internal byref constructor's assembly boundary.
+        // Use the public factory with the same byref/length contract when present.
+        var factoryName = span.GetGenericTypeDefinition().FullName == "System.Span`1" ? "CreateSpan" : "CreateReadOnlySpan";
+        var factory = span
+            .Assembly.GetType("System.Runtime.InteropServices.MemoryMarshal")
+            ?.DeclaredMethods.Where(m =>
+                m.Name == factoryName
+                && m.IsPublic
+                && m.IsStatic
+                && m.IsGenericMethodDefinition
+                && m.GetGenericArguments().Length == 1
+                && m.RootDefinition != caller?.RootDefinition
+            )
+            .Select(m => (MethodInfo)m.MakeGenericMethod(element))
+            .FirstOrDefault(m =>
+                m.ReturnType == span
+                && m.DeclaredParameters
+                    is [{ ParameterType: { IsByRef: true, ElementType: var referent } }, { ParameterType.FullName: "System.Int32" }]
+                && referent == element
+            );
+        if (factory is not null)
+        {
+            var result = new IrValue(nextId++, IrType.Aggregate);
+            instructions.Add(
+                new IrManagedCall(address, IrManagedCallKind.Static, factory, null, [GetPointer(ref nextId), GetLength(ref nextId)], result, false)
+            );
+            instructions.Add(new IrIndirectStore(address, destination, span, result));
+            return true;
+        }
+        var source = AddressAnalysis.DecomposePointer(pointer, definitions);
+        if (
+            lengthBits is not null
+            || source is not { Base: { } array, Index: null }
+            || source.Offset != layout.ArrayHeaderSize
+            || GetType(types, array) is not { Kind: ManagedValueKind.ObjectReference, Type.IsArray: true } arrayType
+            || arrayType.Type.GetArrayRank() != 1
+            || arrayType.Type.ElementType != element
+            || !(element.IsValueType || element.IsSealed)
+            || definitions.GetDefinition(length).Instruction is not IrArrayLength { Array: var lengthArray }
+            || lengthArray != array
+        )
+            return false;
+        var arrayConstructor = span.DeclaredConstructors.FirstOrDefault(c =>
+            c.IsPublic
+            && !c.IsStatic
+            && c.RootDefinition != caller?.RootDefinition
+            && c.DeclaredParameters is [{ ParameterType: var parameter }]
+            && parameter == arrayType.Type
+        );
+        if (arrayConstructor is null)
+            return false;
+        // The entire array supplies both words. Exact element types avoid adding
+        // a covariance check to a pointer-based span over another array subtype.
+        instructions.Add(new IrManagedCall(address, IrManagedCallKind.DirectInstance, arrayConstructor, destination, [array], null, false));
+        return true;
+
+        IrValue GetLength(ref int nextValue)
+        {
+            if (lengthBits is not { } bits)
+                return length;
+            var constant = new IrValue(nextValue++, IrType.Int32);
+            instructions.Add(new IrConstant(address, constant, bits));
+            return constant;
+        }
+
+        IrValue GetPointer(ref int nextValue)
+        {
+            if (bufferFields.IsEmpty)
+                return pointer;
+            var first = new IrValue(nextValue++, pointer.Type);
+            instructions.Add(new IrFieldAddress(address, pointer, bufferFields, first));
+            return first;
+        }
     }
 
     private static bool TryClearOverlappingFields(
-        IrStore first,
-        IrStore second,
+        IrBlock block,
+        int index,
         Dictionary<int, ulong> constants,
+        DefUseIndex definitions,
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> types,
         ref int nextId,
-        ImmutableArray<IrInstruction>.Builder instructions
+        ImmutableArray<IrInstruction>.Builder instructions,
+        out int consumed
     )
     {
-        if (
-            first.Pointer != second.Pointer
-            || first.Access.MemoryIndex != 0
-            || second.Access.MemoryIndex != 0
-            || !constants.TryGetValue(first.Value.Id, out var a)
-            || a != 0
-            || !constants.TryGetValue(second.Value.Id, out var b)
-            || b != 0
-        )
+        consumed = 0;
+        var ranges = new List<(long Start, long End)>();
+        IrValue receiver = default;
+        for (var i = index; i < block.Instructions.Length; i++)
+        {
+            if (
+                block.Instructions[i] is not IrStore { Access.MemoryIndex: 0 } store
+                || !constants.TryGetValue(store.Value.Id, out var bits)
+                || bits != 0
+            )
+                break;
+            var address = AddressAnalysis.DecomposeMemoryAccess(store.Access, store.Pointer, definitions);
+            if (address.Base is not { } root || address.Index is not null || address.Offset < 0 || i != index && root != receiver)
+                break;
+            receiver = root;
+            ranges.Add((address.Offset, address.Offset + store.Access.Width));
+        }
+        if (ranges.Count < 2)
             return false;
-        var start = Math.Min(first.Access.Offset, second.Access.Offset);
-        var end = Math.Max((long)first.Access.Offset + first.Access.Width, (long)second.Access.Offset + second.Access.Width);
-        if (end - start >= first.Access.Width + second.Access.Width)
-            return false;
-        var receiver = GetType(types, first.Pointer);
+        var receiverType = GetType(types, receiver);
         if (
-            receiver
+            receiverType
             is not { Kind: ManagedValueKind.ObjectReference, Type.IsValueType: false }
                 and not { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type.IsValueType: true }
         )
             return false;
-        var width = (int)(end - start);
-        if (
-            !layout.TryResolveCoveredFields(receiver.Type, false, receiver.Type.IsValueType, start, width, out var fields)
-            || fields.Sum(f => layout.GetValueStorageSize(f.FieldType)) != width
-            || fields.Any(static f => f.Chain.Any(static member => Il2CppRuntimeLayout.IsExplicitLayout(member.DeclaringType)))
-        )
+        ranges.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        var merged = new List<(long Start, long End)>();
+        var overlaps = false;
+        foreach (var range in ranges)
+        {
+            if (merged.Count == 0 || range.Start > merged[^1].End)
+                merged.Add(range);
+            else
+            {
+                overlaps |= range.Start < merged[^1].End;
+                merged[^1] = (merged[^1].Start, Math.Max(merged[^1].End, range.End));
+            }
+        }
+        if (!overlaps)
             return false;
-        // The two zero stores jointly cover whole fields; neither partial write
-        // is observable before the next one on this straight-line path.
-        EmitZeroFieldStores(first.Address, first.Pointer, null, false, fields, layout, ref nextId, instructions);
+        var covered = ImmutableArray.CreateBuilder<(ImmutableArray<FieldInfo> Chain, TypeInfo FieldType)>();
+        foreach (var (start, end) in merged)
+        {
+            if (
+                end - start > int.MaxValue
+                || !layout.TryResolveCoveredFields(receiverType.Type, false, receiverType.Type.IsValueType, start, (int)(end - start), out var fields)
+                || fields.Sum(f => layout.GetValueStorageSize(f.FieldType)) != end - start
+                || fields.Any(static f => f.Chain.Any(static member => Il2CppRuntimeLayout.IsExplicitLayout(member.DeclaringType)))
+            )
+                return false;
+            covered.AddRange(fields);
+        }
+        // LLVM can clear an unaligned tail before or after wider aligned stores.
+        // Merge only uninterrupted zero writes to the same object, with exact field
+        // coverage; no read, call, or partial reference write may cross the rewrite.
+        EmitZeroFieldStores(block.Instructions[index].Address, receiver, null, false, covered.ToImmutable(), layout, ref nextId, instructions);
+        consumed = ranges.Count;
         return true;
     }
 
@@ -1836,6 +2183,20 @@ internal static partial class MemoryAndCallRecoverer
             instructions.Add(new IrInitValue(store.Address, address, type));
             return true;
         }
+        if (
+            type.IsGenericType
+            && type.Assembly == layout.SystemObjectType.Assembly
+            && type.GetGenericTypeDefinition().FullName is "System.Span`1" or "System.ReadOnlySpan`1"
+        )
+        {
+            // A native word merged across branches is still an aggregate store.
+            // Expose its typed destination so incoming span values can be rebuilt
+            // before CIL emission attempts to assign an integer to the field.
+            var address = new IrValue(nextId++, store.Instance.Type);
+            instructions.Add(new IrFieldAddress(store.Address, store.Instance, store.FieldChain, address));
+            instructions.Add(new IrStore(store.Address, new(0, 0, 0, 8, false), address, store.Value));
+            return true;
+        }
         if (!TryGetPackedWords(store.Value, definitions, constants, out var low, out var high))
             return false;
         if (
@@ -1857,27 +2218,16 @@ internal static partial class MemoryAndCallRecoverer
     )
     {
         low = high = default;
-        return definitions.GetValueOrDefault(value.Id)
-                is IrNumeric { Operation: IrNumericOperation.Or, Inputs: [var left, var right], Result.Type: IrType.Int64 }
-            && (TryGetHalves(left, right, out low, out high) || TryGetHalves(right, left, out low, out high));
-
-        bool TryGetHalves(IrValue lowBits, IrValue highBits, out IrValue lowValue, out IrValue highValue)
-        {
-            lowValue = default;
-            highValue = default;
-            if (
-                definitions.GetValueOrDefault(lowBits.Id) is not IrNumeric { Operation: IrNumericOperation.ExtendUnsigned, Inputs: [var l] }
-                || definitions.GetValueOrDefault(highBits.Id) is not IrNumeric { Operation: IrNumericOperation.ShiftLeft, Inputs: [var h, var shift] }
-                || !constants.TryGetValue(shift.Id, out var shiftBits)
-                || (shiftBits & 63) != 32
-                || definitions.GetValueOrDefault(h.Id)
-                    is not IrNumeric { Operation: IrNumericOperation.ExtendUnsigned or IrNumericOperation.ExtendSigned, Inputs: [var source] }
-            )
-                return false;
-            lowValue = l;
-            highValue = source;
-            return true;
-        }
+        if (
+            !TryGetPackedWord(value, 0, definitions, constants, out var lowWord, 0)
+            || lowWord.Bits is not null
+            || !TryGetPackedWord(value, 1, definitions, constants, out var highWord, 0)
+            || highWord.Bits is not null
+        )
+            return false;
+        low = lowWord.Source;
+        high = highWord.Source;
+        return true;
     }
 
     private static bool TryRecoverPackedFieldExtraction(
@@ -1890,6 +2240,46 @@ internal static partial class MemoryAndCallRecoverer
         ImmutableArray<IrInstruction>.Builder instructions
     )
     {
+        if (
+            numeric is { Operation: IrNumericOperation.And, Inputs: [var left, var right], Result.Type: IrType.Int64 }
+            && (constants.ContainsKey(left.Id) || constants.ContainsKey(right.Id))
+        )
+        {
+            var packedValue = constants.ContainsKey(right.Id) ? left : right;
+            var mask = constants[constants.ContainsKey(right.Id) ? right.Id : left.Id];
+            var fieldOffset = mask == uint.MaxValue ? 0 : 4;
+            if (
+                mask is uint.MaxValue or 0xFFFFFFFF00000000UL
+                && GetType(valueTypes, packedValue) is { Kind: ManagedValueKind.Value, Type: { } packedType }
+                && layout.GetValueStorageSize(packedType) == 8
+                && layout.TryResolveInstanceFieldChain(packedType, true, fieldOffset, 4, null, out var fields)
+                && !fields.Any(static f => Il2CppRuntimeLayout.IsExplicitLayout(f.DeclaringType))
+                && IsBitProjectableScalar(fields[^1].FieldType)
+                && layout.GetValueStorageSize(fields[^1].FieldType) == 4
+            )
+            {
+                // A whole-word mask selects a scalar field from the existing
+                // value snapshot. Never reconstruct a reference as integer bits.
+                var native = GuardAndHelperRewriter.ValueLoadIrType(fields[^1].FieldType, layout.PointerSize);
+                var field = new IrValue(nextId++, native);
+                instructions.Add(new IrFieldLoad(numeric.Address, packedValue, fields, field));
+                if (native == IrType.Float32)
+                {
+                    var bits = new IrValue(nextId++, IrType.Int32);
+                    instructions.Add(new IrNumeric(numeric.Address, IrNumericOperation.Reinterpret, [field], bits));
+                    field = bits;
+                }
+                var extended = fieldOffset == 0 ? numeric.Result : new IrValue(nextId++, IrType.Int64);
+                instructions.Add(new IrNumeric(numeric.Address, IrNumericOperation.ExtendUnsigned, [field], extended));
+                if (fieldOffset != 0)
+                {
+                    var wordShift = new IrValue(nextId++, IrType.Int64);
+                    instructions.Add(new IrConstant(numeric.Address, wordShift, 32));
+                    instructions.Add(new IrNumeric(numeric.Address, IrNumericOperation.ShiftLeft, [extended, wordShift], numeric.Result));
+                }
+                return true;
+            }
+        }
         if (
             numeric
                 is {
@@ -2013,9 +2403,21 @@ internal static partial class MemoryAndCallRecoverer
         )
         {
             var stride = layout.GetArrayElementStride(arrType.ElementType);
-            if (stride > 0 && addr.Scale % stride == 0 && addr.Offset == layout.ArrayHeaderSize)
+            if (
+                stride > 0
+                && addr.Scale % stride == 0
+                && addr.Offset >= layout.ArrayHeaderSize
+                && (addr.Offset - layout.ArrayHeaderSize) % stride == 0
+            )
             {
-                indexVal = AdjustArrayIndex(num.Address, indexVal, addr.Scale / stride, 0, ref nextId, insts);
+                indexVal = AdjustArrayIndex(
+                    num.Address,
+                    indexVal,
+                    addr.Scale / stride,
+                    (addr.Offset - layout.ArrayHeaderSize) / stride,
+                    ref nextId,
+                    insts
+                );
                 insts.Add(new IrArrayElementAddress(num.Address, baseVal, indexVal, arrType.ElementType, num.Result));
                 return true;
             }
@@ -2150,7 +2552,7 @@ internal static partial class MemoryAndCallRecoverer
             !isRawPointerArithmetic
             && currentType.Kind is ManagedValueKind.StackSlotAddress or ManagedValueKind.ByRef
             && expectedElementType is not null
-            && Il2CppRuntimeLayout.TypesMatch(currentType.Type, expectedElementType)
+            && (expectedElementType.FullName == "System.Void" || Il2CppRuntimeLayout.TypesMatch(currentType.Type, expectedElementType))
         )
         {
             return ptrOperand;
@@ -2175,10 +2577,22 @@ internal static partial class MemoryAndCallRecoverer
         )
         {
             var stride = layout.GetArrayElementStride(arrType.ElementType);
-            if (stride > 0 && addr.Scale % stride == 0 && addr.Offset == layout.ArrayHeaderSize)
+            if (
+                stride > 0
+                && addr.Scale % stride == 0
+                && addr.Offset >= layout.ArrayHeaderSize
+                && (addr.Offset - layout.ArrayHeaderSize) % stride == 0
+            )
             {
                 var elemAddr = new IrValue(nextId++, ptrIrType);
-                indexVal = AdjustArrayIndex(address, indexVal, addr.Scale / stride, 0, ref nextId, insts);
+                indexVal = AdjustArrayIndex(
+                    address,
+                    indexVal,
+                    addr.Scale / stride,
+                    (addr.Offset - layout.ArrayHeaderSize) / stride,
+                    ref nextId,
+                    insts
+                );
                 insts.Add(new IrArrayElementAddress(address, baseVal, indexVal, arrType.ElementType, elemAddr));
                 return elemAddr;
             }

@@ -92,6 +92,8 @@ public static class IrSemantics
             IrStorage s => s.Arguments,
             IrSlotStore s => [s.Value],
             IrInitValue i => [i.TargetAddress],
+            IrMemoryFill f => [f.TargetAddress, f.ByteValue, f.ByteCount],
+            IrMemoryCopy c => [c.TargetAddress, c.SourceAddress, c.ByteCount],
             IrFieldLoad f => [f.Instance],
             IrFieldStore f => [f.Instance, f.Value],
             IrFieldAddress f => [f.Instance],
@@ -199,6 +201,8 @@ public static class IrSemantics
             IrStorage s => s with { Arguments = MapArray(s.Arguments, map) },
             IrSlotStore s => s with { Value = map(s.Value) },
             IrInitValue i => i with { TargetAddress = map(i.TargetAddress) },
+            IrMemoryFill f => f with { TargetAddress = map(f.TargetAddress), ByteValue = map(f.ByteValue), ByteCount = map(f.ByteCount) },
+            IrMemoryCopy c => c with { TargetAddress = map(c.TargetAddress), SourceAddress = map(c.SourceAddress), ByteCount = map(c.ByteCount) },
             IrFieldLoad f => f with { Instance = map(f.Instance) },
             IrFieldStore f => f with { Instance = map(f.Instance), Value = map(f.Value) },
             IrFieldAddress f => f with { Instance = map(f.Instance) },
@@ -259,6 +263,8 @@ public static class IrSemantics
             or IrIndirectCall
             or IrSlotStore
             or IrInitValue
+            or IrMemoryFill
+            or IrMemoryCopy
             or IrFieldStore
             or IrStaticFieldStore
             or IrIndirectStore
@@ -280,6 +286,8 @@ public static class IrSemantics
             or IrDirectCall
             or IrIndirectCall
             or IrInitValue
+            or IrMemoryFill
+            or IrMemoryCopy
             or IrFieldLoad
             or IrFieldStore
             or IrStaticFieldLoad

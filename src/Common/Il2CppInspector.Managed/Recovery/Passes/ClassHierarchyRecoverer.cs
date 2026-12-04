@@ -218,6 +218,61 @@ internal static class ClassHierarchyRecoverer
                 }
             }
         }
+        // Recover explicit guards before queries whose bound is supplied by the
+        // static type, so their depth loads do not become orphaned runtime reads.
+        foreach (var block in body.Blocks)
+        {
+            foreach (var equality in block.Instructions.OfType<IrNumeric>())
+            {
+                if (
+                    equality is not { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual, Inputs: [var left, var right] }
+                    || !TryMatchHierarchyEntry(
+                        left,
+                        right,
+                        out var targetType,
+                        out var loaded,
+                        out var record,
+                        out var hierarchy,
+                        out var targetDepth,
+                        out var klass,
+                        out var instance
+                    )
+                    || ClassDepth(targetType) is not { } required
+                    || ClassDepth(types[instance.Id].Type) is not { } guaranteed
+                    || guaranteed < required
+                )
+                    continue;
+                // IL2CPP class ancestry fixes a minimum hierarchy length even when
+                // LLVM removes the depth guard. Preserve the header's null trap.
+                var removed = CollectRemovableLookup(loaded, record, hierarchy, targetDepth, default, klass, null, equality, null);
+                if (removed is null)
+                    continue;
+                var next = body.ValueCount;
+                var tested = new IrValue(next++, instance.Type);
+                var zero = new IrValue(next++, instance.Type);
+                return ApplyRewrite(
+                    body,
+                    next,
+                    klass,
+                    -1,
+                    0,
+                    default,
+                    block.Id,
+                    removed,
+                    [
+                        new IrTypeCheck(equality.Address, IrTypeCheckKind.IsInst, instance, targetType, tested),
+                        new IrConstant(equality.Address, zero, 0),
+                        new IrNumeric(
+                            equality.Address,
+                            equality.Operation == IrNumericOperation.Equal ? IrNumericOperation.NotEqual : IrNumericOperation.Equal,
+                            [tested, zero],
+                            equality.Result
+                        ),
+                    ],
+                    equality
+                );
+            }
+        }
         return body;
 
         bool SameValue(IrValue left, IrValue right) =>
@@ -261,38 +316,11 @@ internal static class ClassHierarchyRecoverer
             comparison = null;
             sufficient = tooShallow = default;
 
-            var target = left;
-            loaded = right;
-            if (types[target.Id].Kind != ManagedValueKind.ClassPointer)
-                (target, loaded) = (loaded, target);
             if (
-                types[target.Id]
-                    is not {
-                        Kind: ManagedValueKind.ClassPointer,
-                        IsExactClassPointer: true,
-                        Type: { IsValueType: false, IsInterface: false, IsArray: false, IsGenericParameter: false } resolvedTarget
-                    }
-                || !Load(loaded, 0, layout.PointerSize, out record)
-            )
-                return false;
-            targetType = resolvedTarget;
-
-            var address = AddressAnalysis.DecomposePointer(record, defs);
-            if (
-                address.Base is not { } hBase
-                || address.Index is not { } tDepth
-                || address.Scale != layout.PointerSize
-                || address.Offset != -layout.PointerSize
-                || !Load(tDepth, fields.Depth, 1, out var depthTarget)
-                || depthTarget != target
-                || !Load(hBase, fields.Hierarchy, layout.PointerSize, out klass)
-                || !Load(klass, 0, layout.PointerSize, out instance)
-                || types[instance.Id].Kind != ManagedValueKind.ObjectReference
+                !TryMatchHierarchyEntry(left, right, out targetType, out loaded, out record, out hierarchy, out targetDepth, out klass, out instance)
                 || cfg.GetIncomingEdges(block.Id) is not [var incoming]
             )
                 return false;
-            hierarchy = hBase;
-            targetDepth = tDepth;
 
             guard = cfg.GetBlock(incoming.SourceBlockId);
             if (
@@ -328,6 +356,68 @@ internal static class ClassHierarchyRecoverer
             return sufficient.Target == block.Id;
         }
 
+        bool TryMatchHierarchyEntry(
+            IrValue left,
+            IrValue right,
+            out TypeInfo targetType,
+            out IrValue loaded,
+            out IrValue record,
+            out IrValue hierarchy,
+            out IrValue targetDepth,
+            out IrValue klass,
+            out IrValue instance
+        )
+        {
+            targetType = null;
+            loaded = record = hierarchy = targetDepth = klass = instance = default;
+            var target = left;
+            loaded = right;
+            if (types[target.Id].Kind != ManagedValueKind.ClassPointer)
+                (target, loaded) = (loaded, target);
+            if (
+                types[target.Id]
+                    is not {
+                        Kind: ManagedValueKind.ClassPointer,
+                        IsExactClassPointer: true,
+                        Type: { IsValueType: false, IsInterface: false, IsArray: false, IsGenericParameter: false } resolvedTarget
+                    }
+                || !Load(loaded, 0, layout.PointerSize, out record)
+            )
+                return false;
+            targetType = resolvedTarget;
+
+            var address = AddressAnalysis.DecomposePointer(record, defs);
+            if (
+                address.Base is not { } hBase
+                || address.Index is not { } tDepth
+                || address.Scale != layout.PointerSize
+                || address.Offset != -layout.PointerSize
+                || !Load(tDepth, fields.Depth, 1, out var depthTarget)
+                || depthTarget != target
+                || !Load(hBase, fields.Hierarchy, layout.PointerSize, out klass)
+                || !Load(klass, 0, layout.PointerSize, out instance)
+                || types[instance.Id].Kind != ManagedValueKind.ObjectReference
+            )
+                return false;
+            hierarchy = hBase;
+            targetDepth = tDepth;
+
+            return true;
+        }
+
+        static int? ClassDepth(TypeInfo type)
+        {
+            var depth = 0;
+            while (type is { IsInterface: false, IsArray: false, IsGenericParameter: false, IsValueType: false } && depth < 255)
+            {
+                depth++;
+                if (type.FullName == "System.Object")
+                    return depth;
+                type = type.BaseType;
+            }
+            return null;
+        }
+
         HashSet<IrInstruction> CollectRemovableLookup(
             IrValue loaded,
             IrValue record,
@@ -341,9 +431,13 @@ internal static class ClassHierarchyRecoverer
         )
         {
             var removed = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance);
-            foreach (var value in new[] { loaded, hierarchy, targetDepth, actualDepth, klass })
+            foreach (var value in new[] { loaded, hierarchy, targetDepth, klass })
                 removed.Add(defs.GetDefinition(value).Instruction);
-            removed.Add(comparison);
+            if (comparison is not null)
+            {
+                removed.Add(defs.GetDefinition(actualDepth).Instruction);
+                removed.Add(comparison);
+            }
             removed.Add(equality);
             if (extra is not null)
                 removed.Add(extra);
@@ -351,7 +445,10 @@ internal static class ClassHierarchyRecoverer
             var lookupBlock = cfg.GetBlock(defs.GetDefinition(loaded).BlockId);
             // The former bounds-success block is now unconditional. It may contain
             // only the checked lookup and nontrapping address calculations.
-            if (lookupBlock.Instructions.Any(i => !removed.Contains(i) && (IrSemantics.HasSideEffects(i) || IrSemantics.MayTrap(i))))
+            if (
+                comparison is not null
+                && lookupBlock.Instructions.Any(i => !removed.Contains(i) && (IrSemantics.HasSideEffects(i) || IrSemantics.MayTrap(i)))
+            )
                 return null;
             bool restored;
             do
@@ -398,7 +495,8 @@ internal static class ClassHierarchyRecoverer
             IrEdge sufficientEdge,
             int matchBlockId,
             HashSet<IrInstruction> removed,
-            IrInstruction[] injected
+            IrInstruction[] injected,
+            IrInstruction insertionPoint = null
         )
         {
             var header = (IrLoad)defs.GetDefinition(classPointer).Instruction;
@@ -431,10 +529,12 @@ internal static class ClassHierarchyRecoverer
                         parameters = [];
                         instructions.Clear();
                     }
+                    if (ReferenceEquals(instruction, insertionPoint))
+                        instructions.AddRange(injected);
                     if (!removed.Contains(instruction))
                         instructions.Add(instruction);
                 }
-                if (block.Id == matchBlockId)
+                if (block.Id == matchBlockId && insertionPoint is null)
                     instructions.AddRange(injected);
                 blocks.Add(
                     new(

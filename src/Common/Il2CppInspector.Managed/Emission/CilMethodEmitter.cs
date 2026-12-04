@@ -194,6 +194,7 @@ public sealed partial class CilMethodEmitter(Il2CppRuntimeLayout layout = null)
                     or ManagedValueKind.TypeHandlePointer
                     or ManagedValueKind.MethodPointer
                     or ManagedValueKind.MethodCodePointer
+                    or ManagedValueKind.MethodInvokerPointer
                     or ManagedValueKind.FieldPointer
                     or ManagedValueKind.StaticFieldsPointer
                     or ManagedValueKind.RgctxPointer
@@ -538,7 +539,7 @@ public sealed partial class CilMethodEmitter(Il2CppRuntimeLayout layout = null)
                 {
                     if ((uint)v.Id >= (uint)valueLen || next.Kind == ManagedValueKind.Unresolved)
                         return false;
-                    var joined = ManagedValueType.Join(valueTypes[v.Id], next, sysObj);
+                    var joined = ManagedTypePropagation.JoinNativeValues(valueTypes[v.Id], next, v.Type, GetLayout());
                     if (joined == valueTypes[v.Id])
                         return false;
                     valueTypes[v.Id] = joined;
@@ -563,7 +564,12 @@ public sealed partial class CilMethodEmitter(Il2CppRuntimeLayout layout = null)
                                 case IrLocalWrite lw when lw.Index < (uint)localCount:
                                 {
                                     written.Add(lw.Index);
-                                    var joined = ManagedValueType.Join(localTypes[lw.Index], GetVal(lw.Value), sysObj);
+                                    var joined = ManagedTypePropagation.JoinNativeValues(
+                                        localTypes[lw.Index],
+                                        GetVal(lw.Value),
+                                        fallbackIrTypes[lw.Index],
+                                        GetLayout()
+                                    );
                                     if (joined != localTypes[lw.Index])
                                     {
                                         localTypes[lw.Index] = joined;
@@ -664,7 +670,15 @@ public sealed partial class CilMethodEmitter(Il2CppRuntimeLayout layout = null)
                                     changed |= SetVal(isNull.Result, ManagedValueType.Scalar(sysBool));
                                     break;
                                 case IrSelect sel:
-                                    changed |= SetVal(sel.Result, ManagedValueType.Join(GetVal(sel.WhenTrue), GetVal(sel.WhenFalse), sysObj));
+                                    changed |= SetVal(
+                                        sel.Result,
+                                        ManagedTypePropagation.JoinNativeValues(
+                                            GetVal(sel.WhenTrue),
+                                            GetVal(sel.WhenFalse),
+                                            sel.Result.Type,
+                                            GetLayout()
+                                        )
+                                    );
                                     break;
                                 case IrNumeric num:
                                     if (num.Operation is IrNumericOperation.Add or IrNumericOperation.Subtract)
@@ -898,7 +912,7 @@ public sealed partial class CilMethodEmitter(Il2CppRuntimeLayout layout = null)
                 case ManagedValueKind.ByRef:
                 case ManagedValueKind.StackSlotAddress:
                     var elemSig = vt.Type is not null ? _resolver.ResolveTypeSig(vt.Type) : _module.CorLibTypes.Byte;
-                    return new ByRefSig(elemSig);
+                    return elemSig.ElementType == ElementType.Void ? new PtrSig(elemSig) : new ByRefSig(elemSig);
 
                 default:
                     return DefaultIrTypeSig(fallbackIrType);

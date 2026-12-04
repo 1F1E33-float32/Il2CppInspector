@@ -81,6 +81,39 @@ public sealed class MethodAnalysis
         return new(simplified);
     }
 
+    internal static IrMethodBody SpecializeParameters(IrMethodBody body, ImmutableArray<ulong?> arguments)
+    {
+        var entry = body.Blocks[0];
+        var replacements = new Dictionary<int, IrValue>();
+        var literals = ImmutableArray.CreateBuilder<IrInstruction>();
+        var next = body.ValueCount;
+        for (var i = 0; i < entry.Parameters.Length; i++)
+        {
+            if (arguments[i] is not { } bits)
+                continue;
+            var parameter = entry.Parameters[i];
+            var value = new IrValue(next++, parameter.Type);
+            replacements.Add(parameter.Id, value);
+            literals.Add(new IrConstant(entry.Terminator.Address, value, bits));
+        }
+        if (replacements.Count == 0)
+            return body;
+        // Keep the native ABI and unused entry parameters intact. Only uses of
+        // proven call-site constants change; SCCP then removes unreachable effects.
+        IrValue Map(IrValue value) => replacements.GetValueOrDefault(value.Id, value);
+        var blocks = body
+            .Blocks.Select(block =>
+                block with
+                {
+                    Instructions = [.. block.Instructions.Select(i => IrSemantics.RewriteOperands(i, Map))],
+                    Terminator = IrSemantics.RewriteTerminator(block.Terminator, Map),
+                }
+            )
+            .ToImmutableArray();
+        blocks = blocks.SetItem(0, blocks[0] with { Instructions = literals.ToImmutable().AddRange(blocks[0].Instructions) });
+        return Simplify(body with { Blocks = blocks, ValueCount = next }).Body;
+    }
+
     /// <summary>Lowers SSA block parameters into coalesced locals while preserving simultaneous branch-edge assignments for emission.</summary>
     public static IrMethodBody LowerSsa(IrMethodBody body, CancellationToken cancellationToken = default)
     {

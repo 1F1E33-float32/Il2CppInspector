@@ -2,7 +2,6 @@ using System.Collections.Immutable;
 using System.Numerics;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Analysis.DataFlow;
-using Il2CppInspector.Managed.Analysis.Ssa;
 using Il2CppInspector.Managed.Intermediate;
 
 namespace Il2CppInspector.Managed.Analysis.Simplification;
@@ -566,6 +565,19 @@ public static class InstructionSimplifier
                     replacement = inner;
                     return true;
 
+                case IrNumericOperation.Wrap when xDef is IrNumeric { Operation: IrNumericOperation.Or, Inputs: [var a, var b] }:
+                    if ((knownBits.GetKnownBits(a).KnownZero & uint.MaxValue) == uint.MaxValue)
+                    {
+                        emitInstruction(numeric with { Inputs = [b] });
+                        return true;
+                    }
+                    if ((knownBits.GetKnownBits(b).KnownZero & uint.MaxValue) == uint.MaxValue)
+                    {
+                        emitInstruction(numeric with { Inputs = [a] });
+                        return true;
+                    }
+                    return false;
+
                 case IrNumericOperation.Reinterpret
                     when xDef is IrNumeric { Operation: IrNumericOperation.Reinterpret, Inputs: [var inner] } && inner.Type == resultType:
                     replacement = inner;
@@ -872,6 +884,36 @@ public static class InstructionSimplifier
             or IrNumericOperation.RotateRight when (rc & (uint)(widthBits - 1)) == 0:
                 replacement = left;
                 return true;
+
+            case IrNumericOperation.ShiftRightUnsigned:
+                var rightShift = (int)(rc & (uint)(widthBits - 1));
+                var survivingMask = (allOnes << rightShift) & allOnes;
+                if (leftDef is IrNumeric { Operation: IrNumericOperation.Or, Inputs: [var orLeft, var orRight] })
+                {
+                    if ((knownBits.GetKnownBits(orLeft).KnownZero & survivingMask) == survivingMask)
+                    {
+                        emitInstruction(numeric with { Inputs = [orRight, right] });
+                        return true;
+                    }
+                    if ((knownBits.GetKnownBits(orRight).KnownZero & survivingMask) == survivingMask)
+                    {
+                        emitInstruction(numeric with { Inputs = [orLeft, right] });
+                        return true;
+                    }
+                }
+                if (
+                    leftDef is IrNumeric { Operation: IrNumericOperation.ShiftLeft, Inputs: [var unshifted, var shiftAmount] }
+                    && tryGetConstant(shiftAmount) is { } leftShift
+                    && (leftShift & (uint)(widthBits - 1)) == (uint)rightShift
+                )
+                {
+                    // The matching shifts retain only the original low bits. Keep
+                    // that mask unless known-bits proves the discarded bits zero.
+                    var mask = emitConstant(numeric.Address, inputType, allOnes >> rightShift);
+                    emitInstruction(new IrNumeric(numeric.Address, IrNumericOperation.And, [unshifted, mask], numeric.Result));
+                    return true;
+                }
+                return false;
 
             case IrNumericOperation.Equal:
                 if (rc == 0)

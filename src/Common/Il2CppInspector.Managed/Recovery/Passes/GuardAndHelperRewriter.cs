@@ -13,14 +13,15 @@ using Il2CppInspector.Reflection;
 namespace Il2CppInspector.Managed.Recovery.Passes;
 
 /// <summary>Folds IL2CPP lazy metadata and static-constructor guards and lowers runtime helper calls into managed IR.</summary>
-internal static class GuardAndHelperRewriter
+internal static partial class GuardAndHelperRewriter
 {
     public static IrMethodBody Rewrite(
         IrMethodBody body,
         MethodBase currentMethod,
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
-        AbiMethodSignature nativeSignature
+        AbiMethodSignature nativeSignature,
+        ImmutableArray<ManagedValueType> entryTypes = default
     )
     {
         var working = UnwrapTrampolinesAndConstantIndirectCalls(body, frontend, layout);
@@ -31,7 +32,19 @@ internal static class GuardAndHelperRewriter
         ImmutableArray<ManagedValueType> types;
         while (true)
         {
-            types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature);
+            types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature, entryTypes: entryTypes);
+            var afterArguments = RecoverGenericArgumentAddresses(working, frontend, layout, types, nativeSignature);
+            if (!ReferenceEquals(afterArguments, working))
+            {
+                working = afterArguments;
+                continue;
+            }
+            var afterCopies = RecoverGenericArgumentCopies(working, layout, types);
+            if (!ReferenceEquals(afterCopies, working))
+            {
+                working = afterCopies;
+                continue;
+            }
             var afterHierarchy = ClassHierarchyRecoverer.Rewrite(working, layout, types);
             if (!ReferenceEquals(afterHierarchy, working))
             {
@@ -49,7 +62,7 @@ internal static class GuardAndHelperRewriter
         working = FoldMethodMetadataGuards(working, frontend, layout, types);
         working = FoldStaticConstructorGuards(working, frontend, layout, types);
 
-        types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature);
+        types = ManagedTypePropagation.Analyze(working, currentMethod, frontend, layout, nativeSignature, entryTypes: entryTypes);
         working = FoldExactTypeChecks(working, frontend, layout, types);
         working = RecoverClassPointerComparisons(working, layout, types);
         working = RewriteHelpersInBlocks(working, frontend, layout, types);
@@ -128,6 +141,21 @@ internal static class GuardAndHelperRewriter
             var next = body.ValueCount;
             var blocks = body.Blocks.ToBuilder();
             var changed = false;
+            var matchingEdge = matchWhenTrue ? branch.WhenTrue : branch.WhenFalse;
+            if (checkedValue is { } proven && matchingEdge.Arguments.Contains(instance))
+            {
+                var edge = matchingEdge with { Arguments = [.. matchingEdge.Arguments.Select(v => v == instance ? proven : v)] };
+                var index = cfg.GetBlockIndex(block.Id);
+                blocks[index] = block with
+                {
+                    Terminator = branch with
+                    {
+                        WhenTrue = matchWhenTrue ? edge : branch.WhenTrue,
+                        WhenFalse = matchWhenTrue ? branch.WhenFalse : edge,
+                    },
+                };
+                changed = true;
+            }
             for (var i = 0; i < blocks.Count; i++)
             {
                 var dominated = blocks[i];
@@ -150,6 +178,23 @@ internal static class GuardAndHelperRewriter
                     instructions[j] = IrSemantics.RewriteOperands(instruction, v => v == instance ? typed : v);
                     replaced = true;
                 }
+                var terminator = dominated.Terminator;
+                if (IrSemantics.GetEdges(terminator).Any(e => e.Arguments.Contains(instance)))
+                {
+                    IrEdge Map(IrEdge edge) => edge with { Arguments = [.. edge.Arguments.Select(v => v == instance ? typed : v)] };
+                    terminator = terminator switch
+                    {
+                        IrBranch forward => forward with { Edge = Map(forward.Edge) },
+                        IrConditionalBranch conditional => conditional with
+                        {
+                            WhenTrue = Map(conditional.WhenTrue),
+                            WhenFalse = Map(conditional.WhenFalse),
+                        },
+                        IrSwitch choice => choice with { Cases = [.. choice.Cases.Select(Map)], Default = Map(choice.Default) },
+                        _ => terminator,
+                    };
+                    replaced = true;
+                }
                 if (!replaced)
                     continue;
                 changed = true;
@@ -158,7 +203,7 @@ internal static class GuardAndHelperRewriter
                     next++;
                     instructions.Insert(0, new IrTypeCheck(branch.Address, IrTypeCheckKind.CastClass, instance, target, typed));
                 }
-                blocks[i] = dominated with { Instructions = instructions.ToImmutable() };
+                blocks[i] = dominated with { Instructions = instructions.ToImmutable(), Terminator = terminator };
             }
             if (!changed)
                 continue;
@@ -319,7 +364,7 @@ internal static class GuardAndHelperRewriter
         DefUseIndex defs = null;
         foreach (var join in body.Blocks.Skip(1))
         {
-            if (join.Parameters.IsEmpty || join.Instructions.Length is 0 or > 8 || join.Terminator is not (IrBranch or IrReturn))
+            if (join.Parameters.IsEmpty || join.Instructions.Length is 0 or > 16 || join.Terminator is not (IrBranch or IrReturn))
                 continue;
             var incoming = cfg.GetIncomingEdges(join.Id);
             if (incoming.Length is < 2 or > 8 || incoming.Any(e => e.SourceBlockId == join.Id))
@@ -329,12 +374,22 @@ internal static class GuardAndHelperRewriter
             var consumesMetadata = false;
             foreach (var load in join.Instructions.OfType<IrLoad>())
             {
-                if (load.Access is not { MemoryIndex: 0, Offset: 0 } || load.Access.Width != layout.PointerSize)
+                if (load.Access.MemoryIndex != 0 || load.Access.Width != layout.PointerSize)
                     continue;
                 var index = join.Parameters.IndexOf(load.Pointer);
                 if (index < 0)
                     continue;
-                if (incoming.All(e => constants.TryGetValue(e.Edge.Arguments[index].Id, out var bits) && layout.TryGetMetadataUsage(bits, out _)))
+                // Tail merging also shares hierarchy lookups whose object, class,
+                // and target depth came from distinct checked predecessor paths.
+                // Clone the lookup to expose those correlated SSA definitions.
+                if (
+                    load.Access.Offset == layout.ClassHierarchyLayout.Hierarchy
+                        && join.Instructions.Any(static i => i is IrNumeric { Operation: IrNumericOperation.Equal or IrNumericOperation.NotEqual })
+                    || load.Access.Offset == 0
+                        && incoming.All(e =>
+                            constants.TryGetValue(e.Edge.Arguments[index].Id, out var bits) && layout.TryGetMetadataUsage(bits, out _)
+                        )
+                )
                 {
                     consumesMetadata = true;
                     break;
@@ -393,9 +448,10 @@ internal static class GuardAndHelperRewriter
         return body;
     }
 
-    private static IrMethodBody FoldLazyMetadataInitGuards(IrMethodBody body, IManagedFrontend frontend, Il2CppRuntimeLayout layout)
+    internal static IrMethodBody FoldLazyMetadataInitGuards(IrMethodBody body, IManagedFrontend frontend, Il2CppRuntimeLayout layout)
     {
         var cfg = new ControlFlowGraph(body);
+        DefUseIndex uses = null;
         var defs = BuildInstructionMap(body);
         var constants = ManagedTypePropagation.BuildConstantMap(body);
         var hints = layout.HelperHints;
@@ -421,13 +477,26 @@ internal static class GuardAndHelperRewriter
                     continue;
                 masked = true;
             }
+            var flagLoad = defs.GetValueOrDefault(testedValue.Id) as IrLoad;
+            ulong flagAddress;
             if (
-                !defs.TryGetValue(testedValue.Id, out var loadInst)
-                || loadInst is not IrLoad { Access.Width: 1 or 4 } flagLoad
-                || !TryGetConstantAddress(flagLoad.Pointer, flagLoad.Access.Offset, constants, out var flagAddress)
+                flagLoad is not { Access.Width: 1 or 4 }
+                || !TryGetConstantAddress(flagLoad.Pointer, flagLoad.Access.Offset, constants, out flagAddress)
             )
             {
-                continue;
+                if (
+                    !TryMatchJoinedMetadataFlag(
+                        condBranch.Condition,
+                        cfg,
+                        uses ??= new(body),
+                        defs,
+                        constants,
+                        out flagLoad,
+                        out flagAddress,
+                        out trueWhenZero
+                    )
+                )
+                    continue;
             }
 
             var initEdge = trueWhenZero ? condBranch.WhenTrue : condBranch.WhenFalse;
@@ -470,6 +539,59 @@ internal static class GuardAndHelperRewriter
         updated = CfgSimplifier.Simplify(updated);
         updated = DeadCodeEliminator.Eliminate(updated);
         return updated;
+    }
+
+    private static bool TryMatchJoinedMetadataFlag(
+        IrValue condition,
+        ControlFlowGraph cfg,
+        DefUseIndex uses,
+        Dictionary<int, IrInstruction> defs,
+        Dictionary<int, ulong> constants,
+        out IrLoad load,
+        out ulong address,
+        out bool trueWhenZero
+    )
+    {
+        IrLoad matchedLoad = null;
+        ulong matchedAddress = 0;
+        bool? inversion = null;
+        var visited = new HashSet<(int, bool)>();
+        var valid = Match(condition, false) && matchedLoad is not null;
+        load = matchedLoad;
+        address = matchedAddress;
+        trueWhenZero = inversion == true;
+        return valid;
+
+        bool Match(IrValue value, bool invert)
+        {
+            if (visited.Count > 32)
+                return false;
+            if (!visited.Add((value.Id, invert)))
+                return true;
+            if (constants.TryGetValue(value.Id, out var bits))
+                return bits is 0 or 1;
+            var (tested, negated) = MatchZeroComparison(value, defs, constants);
+            if (tested != value)
+                return Match(tested, invert != negated);
+            var definition = uses.GetDefinition(value);
+            if (definition.Kind == ValueDefinitionKind.BlockParameter)
+            {
+                var block = cfg.GetBlock(definition.BlockId);
+                var index = block.Parameters.IndexOf(value);
+                return cfg.GetIncomingEdges(block.Id).All(edge => Match(edge.Edge.Arguments[index], invert));
+            }
+            if (
+                definition.Instruction is not IrLoad { Access: { MemoryIndex: 0, Width: 1 } } flag
+                || !TryGetConstantAddress(flag.Pointer, flag.Access.Offset, constants, out var pointer)
+            )
+                return false;
+            if (matchedLoad is not null)
+                return pointer == matchedAddress && invert == inversion;
+            matchedLoad = flag;
+            matchedAddress = pointer;
+            inversion = invert;
+            return true;
+        }
     }
 
     private static bool IsForwardedMetadataInit(
@@ -791,11 +913,28 @@ internal static class GuardAndHelperRewriter
                 var unboxIndex = -1;
                 for (var n = 0; n < continuation.Instructions.Length; n++)
                 {
+                    IrValue boxed;
+                    IrValue result;
+                    TypeInfo recoveredType = null;
+                    switch (continuation.Instructions[n])
+                    {
+                        case IrDirectCall { Arguments: [var receiver], Results: [var address] } call
+                            when frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
+                                && helper.Kind == RuntimeHelperKind.ObjectUnbox:
+                            boxed = receiver;
+                            result = address;
+                            break;
+                        case IrUnbox { UnboxAny: false } unbox:
+                            boxed = unbox.Object;
+                            result = unbox.Result;
+                            recoveredType = unbox.ValueType;
+                            break;
+                        default:
+                            continue;
+                    }
                     if (
-                        continuation.Instructions[n] is not IrDirectCall { Arguments: [var boxed], Results: [var result] } call
-                        || (CheckedUnbox(left, right, boxed) ?? CheckedUnbox(right, left, boxed)) is not { } unboxedType
-                        || !frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
-                        || helper.Kind != RuntimeHelperKind.ObjectUnbox
+                        (CheckedUnbox(left, right, boxed) ?? CheckedUnbox(right, left, boxed)) is not { } unboxedType
+                        || recoveredType is not null && !Il2CppRuntimeLayout.TypesMatch(recoveredType, unboxedType)
                     )
                         continue;
                     // The check can throw before other loads or calls on the success edge.
@@ -963,7 +1102,7 @@ internal static class GuardAndHelperRewriter
         }
     }
 
-    private static IrMethodBody FoldMethodMetadataGuards(
+    internal static IrMethodBody FoldMethodMetadataGuards(
         IrMethodBody body,
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
@@ -983,6 +1122,7 @@ internal static class GuardAndHelperRewriter
             var (tested, trueWhenZero) = MatchZeroComparison(branch.Condition, defs, constants);
             if (
                 defs.GetValueOrDefault(tested.Id) is not IrLoad load
+                || load.Access.MemoryIndex != 0
                 || load.Access.Width != layout.PointerSize
                 || load.Access.Offset != layout.MethodRgctxDataOffset
                 || GetType(types, load.Pointer) is not { Kind: ManagedValueKind.MethodPointer, Method: { } method }
@@ -996,11 +1136,29 @@ internal static class GuardAndHelperRewriter
             var calls = slowBlock.Instructions.OfType<IrDirectCall>().ToArray();
             if (
                 calls is not [{ Arguments: [var argument] } call]
-                || slowBlock.Instructions.Any(static inst => inst is not IrConstant and not IrDirectCall)
+                || slowBlock.Instructions.Any(inst =>
+                    inst is not IrConstant and not IrDirectCall
+                    && !(inst is IrLoad reload && reload.Pointer == load.Pointer && reload.Access == load.Access)
+                )
                 || GetType(types, argument) is not { Kind: ManagedValueKind.MethodPointer, Method: { } callMethod }
                 || !ReferenceEquals(method, callMethod)
                 || !frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
                 || helper.Kind != RuntimeHelperKind.InitializeMethodMetadata
+            )
+                continue;
+            if (
+                fast
+                    .Arguments.Where(
+                        (argument, position) =>
+                            argument != exit.Edge.Arguments[position]
+                            && !(
+                                argument == load.Result
+                                && defs.GetValueOrDefault(exit.Edge.Arguments[position].Id) is IrLoad reload
+                                && reload.Pointer == load.Pointer
+                                && reload.Access == load.Access
+                            )
+                    )
+                    .Any()
             )
                 continue;
             blocks[i] = block with { Terminator = new IrBranch(branch.Address, fast) };
@@ -1057,7 +1215,10 @@ internal static class GuardAndHelperRewriter
                 continue;
 
             var slowBlock = modifiedBlocks[cfg.GetBlockIndex(slowEdge.Target)];
-            if (IsSharedClassInitPath(slowBlock, slowEdge, fastEdge, klassVal, targetType, frontend, hints))
+            if (
+                IsSharedClassInitPath(slowBlock, slowEdge, fastEdge, klassVal, targetType, frontend, hints)
+                || CanEnterClassInitSlowPath(block, slowEdge, fastEdge, targetType, cfg, defUse, valueTypes, constants, frontend, layout)
+            )
             {
                 // The helper already handles initialized classes. Keep the shared
                 // call and its parameters, including those from other predecessors.
@@ -1068,7 +1229,10 @@ internal static class GuardAndHelperRewriter
             }
             else
             {
-                if (cfg.GetPredecessorIds(slowBlock.Id).Length != 1 || !IsSingleClassInitBlock(slowBlock, targetType, frontend, hints, valueTypes))
+                if (
+                    cfg.GetPredecessorIds(slowBlock.Id).Length != 1
+                    || !IsSingleClassInitBlock(slowBlock, slowEdge, fastEdge, targetType, frontend, hints, valueTypes, constants)
+                )
                     continue;
                 var updatedInsts = block.Instructions.Add(new IrRuntimeClassInit(condBranch.Address, targetType));
                 modifiedBlocks[bIdx] = block with { Instructions = updatedInsts, Terminator = new IrBranch(condBranch.Address, fastEdge) };
@@ -1119,14 +1283,46 @@ internal static class GuardAndHelperRewriter
 
     private static bool IsSingleClassInitBlock(
         IrBlock slowBlock,
+        IrEdge incoming,
+        IrEdge fast,
         TypeInfo expectedType,
         IManagedFrontend frontend,
         in RuntimeHelperLayoutHints hints,
-        ImmutableArray<ManagedValueType> valueTypes
+        ImmutableArray<ManagedValueType> valueTypes,
+        Dictionary<int, ulong> constants
     )
     {
-        if (slowBlock.Terminator is not IrBranch)
+        if (slowBlock.Terminator is not IrBranch { Edge: var exit })
             return false;
+        // A previously recovered initializer can expose new joins. Before using
+        // that additional shape, validate the values supplied by both paths.
+        if (slowBlock.Instructions.Any(static i => i is IrRuntimeClassInit) && !SameContinuation())
+            return false;
+        bool SameContinuation()
+        {
+            if (exit.Target != fast.Target || exit.Arguments.Length != fast.Arguments.Length)
+                return false;
+            for (var i = 0; i < exit.Arguments.Length; i++)
+            {
+                var value = exit.Arguments[i];
+                var parameter = slowBlock.Parameters.IndexOf(value);
+                if (parameter >= 0)
+                    value = incoming.Arguments[parameter];
+                var other = fast.Arguments[i];
+                if (
+                    value == other
+                    || value.Type == other.Type && constants.TryGetValue(value.Id, out var a) && constants.TryGetValue(other.Id, out var b) && a == b
+                )
+                    continue;
+                if (
+                    GetType(valueTypes, value) is not { IsExactClassPointer: true, Type: { } left }
+                    || GetType(valueTypes, other) is not { IsExactClassPointer: true, Type: { } right }
+                    || !Il2CppRuntimeLayout.TypesMatch(left, right)
+                )
+                    return false;
+            }
+            return true;
+        }
         var sawClassInit = false;
         foreach (var inst in slowBlock.Instructions)
         {
@@ -1135,6 +1331,10 @@ internal static class GuardAndHelperRewriter
                 case IrConstant:
                 case IrLoad:
                 case IrNumeric n when !IrSemantics.MayTrap(n):
+                    continue;
+
+                case IrRuntimeClassInit init when Il2CppRuntimeLayout.TypesMatch(init.TargetType, expectedType):
+                    sawClassInit = true;
                     continue;
 
                 case IrDirectCall call
@@ -1182,6 +1382,23 @@ internal static class GuardAndHelperRewriter
             for (var i = 0; i < block.Instructions.Length; i++)
             {
                 var inst = block.Instructions[i];
+
+                if (
+                    inst is IrLoad { Access: { MemoryIndex: 0, Width: 4, Offset: var strideOffset } } strideLoad
+                    && strideOffset == hints.ClassElementSizeOffset
+                    && GetType(valueTypes, strideLoad.Pointer) is { Kind: ManagedValueKind.ClassPointer, Type: { IsArray: true } strideArray }
+                    && strideArray.ElementType is { IsValueType: true, ContainsGenericParameters: false } elementType
+                    && !Il2CppRuntimeLayout.IsStructAggregate(elementType)
+                    && elementType.FullName is not ("System.IntPtr" or "System.UIntPtr")
+                    && layout.GetArrayElementStride(elementType) is > 0 and var elementStride
+                )
+                {
+                    // Value-type arrays are invariant. Their fixed element width
+                    // does not depend on the runtime class of the array instance.
+                    insts.Add(new IrConstant(strideLoad.Address, strideLoad.Result, (ulong)elementStride));
+                    changed = true;
+                    continue;
+                }
 
                 if (
                     inst is IrNumeric { Operation: IrNumericOperation.And, Inputs: [var left, var right] } flagTest
@@ -1244,6 +1461,7 @@ internal static class GuardAndHelperRewriter
                     if (
                         TryEmitZeroRange(fill.Address, fill.Arguments, constants, defs, layout, valueTypes, ref nextId, insts)
                         || TryEmitArrayClearOrFill(fill.Address, fill.Arguments, defs, constants, layout, valueTypes, ref nextId, insts)
+                        || TryEmitUnmanagedFill(fill.Address, fill.Arguments, valueTypes, defUse, insts)
                     )
                     {
                         changed = true;
@@ -1254,7 +1472,10 @@ internal static class GuardAndHelperRewriter
                 if (
                     inst is IrStorage { Operation: IrStorageOperation.MemoryCopy, Index: 0, SecondaryIndex: 0 } bulkCopy
                     && bulkCopy.Arguments.Length == 3
-                    && TryEmitTypedMemoryCopy(bulkCopy.Address, bulkCopy.Arguments, constants, defs, layout, valueTypes, ref nextId, insts)
+                    && (
+                        TryEmitTypedMemoryCopy(bulkCopy.Address, bulkCopy.Arguments, constants, defs, layout, valueTypes, ref nextId, insts)
+                        || TryEmitUnmanagedCopy(bulkCopy.Address, bulkCopy.Arguments, valueTypes, defUse, insts)
+                    )
                 )
                 {
                     changed = true;
@@ -1326,6 +1547,8 @@ internal static class GuardAndHelperRewriter
                                 && store.Array == checkedArray
                                 && (
                                     store.Value == checkedValue
+                                    || GetType(valueTypes, checkedValue).Kind is ManagedValueKind.Null or ManagedValueKind.ZeroConstant
+                                        && GetType(valueTypes, store.Value).Kind is ManagedValueKind.Null or ManagedValueKind.ZeroConstant
                                     || checkedLiteral is not null
                                         && defs.GetValueOrDefault(store.Value.Id) is IrStringLiteral storedLiteral
                                         && storedLiteral.Value == checkedLiteral.Value
@@ -1716,7 +1939,10 @@ internal static class GuardAndHelperRewriter
                             changed = true;
                             continue;
                         }
-                        if (TryEmitArrayClearOrFill(call.Address, call.Arguments, defs, constants, layout, valueTypes, ref nextId, insts))
+                        if (
+                            TryEmitArrayClearOrFill(call.Address, call.Arguments, defs, constants, layout, valueTypes, ref nextId, insts)
+                            || TryEmitUnmanagedFill(call.Address, call.Arguments, valueTypes, defUse, insts)
+                        )
                         {
                             if (call.Results.Length == 1)
                                 replacements[call.Results[0].Id] = call.Arguments[0];
@@ -1730,7 +1956,7 @@ internal static class GuardAndHelperRewriter
                         }
                         break;
 
-                    case RuntimeHelperKind.MemoryMove when call.Arguments.Length == 3 && call.Results.All(r => defUse.GetUses(r).IsEmpty):
+                    case RuntimeHelperKind.MemoryMove when call.Arguments.Length == 3:
                     case RuntimeHelperKind.MemoryCopy when call.Arguments.Length == 3:
                         if (
                             TryEmitTypedMemoryCopy(
@@ -1743,7 +1969,7 @@ internal static class GuardAndHelperRewriter
                                 ref nextId,
                                 insts,
                                 helper.Kind == RuntimeHelperKind.MemoryMove
-                            )
+                            ) || TryEmitUnmanagedCopy(call.Address, call.Arguments, valueTypes, defUse, insts)
                         )
                         {
                             if (call.Results.Length == 1)
@@ -1897,6 +2123,8 @@ internal static class GuardAndHelperRewriter
     {
         var dstPtr = arguments[0];
         var srcPtr = arguments[1];
+        ImmutableArray<FieldInfo> destinationFields = [],
+            sourceFields = [];
         TypeInfo valType;
         if (constants.TryGetValue(arguments[2].Id, out var bytes))
         {
@@ -1904,6 +2132,18 @@ internal static class GuardAndHelperRewriter
                 return false;
             var hasDestination = TryResolvePointedValueType(dstPtr, (int)bytes, layout, valueTypes, out var destType);
             var hasSource = TryResolvePointedValueType(srcPtr, (int)bytes, layout, valueTypes, out var sourceType);
+            if (!hasDestination && !hasSource)
+                hasDestination = TryResolveCopyField(dstPtr, null, (int)bytes, out destType, out destinationFields);
+            if (hasSource && destType != sourceType && TryResolveCopyField(dstPtr, sourceType, (int)bytes, out var nestedDest, out destinationFields))
+            {
+                destType = nestedDest;
+                hasDestination = true;
+            }
+            if (hasDestination && sourceType != destType && TryResolveCopyField(srcPtr, destType, (int)bytes, out var nestedSource, out sourceFields))
+            {
+                sourceType = nestedSource;
+                hasSource = true;
+            }
             valType = destType ?? sourceType;
             if (valType is null || requireMatchingTypes && (!hasDestination || !hasSource || destType != sourceType))
                 return false;
@@ -1920,6 +2160,8 @@ internal static class GuardAndHelperRewriter
             )
                 return false;
         }
+        dstPtr = FieldAddress(dstPtr, destinationFields, ref nextId);
+        srcPtr = FieldAddress(srcPtr, sourceFields, ref nextId);
         var tempVal = new IrValue(nextId++, ValueLoadIrType(valType, layout.PointerSize));
         if (
             defs.TryGetValue(srcPtr.Id, out var srcDef)
@@ -1939,6 +2181,41 @@ internal static class GuardAndHelperRewriter
         else
             insts.Add(new IrIndirectStore(address, dstPtr, valType, tempVal));
         return true;
+
+        bool TryResolveCopyField(IrValue pointer, TypeInfo expected, int size, out TypeInfo resolved, out ImmutableArray<FieldInfo> fields)
+        {
+            resolved = null;
+            fields = [];
+            var type = GetType(valueTypes, pointer);
+            ImmutableArray<FieldInfo> chain = [];
+            var found =
+                type.Kind == ManagedValueKind.StaticFieldsPointer
+                    ? layout.TryResolveStaticFieldChain(type.Type, 0, size, expected, out chain, type.Flag)
+                    : type is { Kind: ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress, Type: { IsValueType: true } owner }
+                        && layout.TryResolveInstanceFieldChain(owner, true, 0, size, expected, out chain);
+            if (
+                !found
+                || expected is not null && !Il2CppRuntimeLayout.TypesMatch(chain[^1].FieldType, expected)
+                || chain.Any(static f => Il2CppRuntimeLayout.IsExplicitLayout(f.DeclaringType))
+            )
+                return false;
+            fields = chain;
+            resolved = fields[^1].FieldType;
+            return true;
+        }
+
+        IrValue FieldAddress(IrValue pointer, ImmutableArray<FieldInfo> fields, ref int valueId)
+        {
+            if (fields.IsEmpty)
+                return pointer;
+            var result = new IrValue(valueId++, pointer.Type);
+            insts.Add(
+                GetType(valueTypes, pointer).Kind == ManagedValueKind.StaticFieldsPointer
+                    ? new IrStaticFieldAddress(address, fields, result)
+                    : new IrFieldAddress(address, pointer, fields, result)
+            );
+            return result;
+        }
     }
 
     // Fully shared IL2CPP code loads the storage size from the actual class.
@@ -1989,16 +2266,26 @@ internal static class GuardAndHelperRewriter
             instructions.Add(new IrInitValue(address, destination, valueType));
             return true;
         }
+        var receiver = destination;
+        var target = GetType(types, receiver);
+        long offset = 0;
+        if (defs.GetValueOrDefault(destination.Id) is IrFieldAddress { Instance: var instance, FieldChain: var chain })
+        {
+            receiver = instance;
+            target = GetType(types, receiver);
+            if (target.Type is null || !layout.TryGetInstanceFieldChainOffset(target.Type, chain, out offset))
+                return false;
+        }
+        var isStatic = target.Kind == ManagedValueKind.StaticFieldsPointer;
+        var isValueAddress = target.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress;
         if (
-            defs.GetValueOrDefault(destination.Id) is not IrFieldAddress { Instance: var receiver, FieldChain: [var start] }
-            || GetType(types, receiver) is not { Kind: ManagedValueKind.ObjectReference, Type: { IsValueType: false } owner }
-            || !layout.TryResolveCoveredFields(owner, false, false, start.Offset, size, out var fields)
-            || fields[0].Chain[0] != start
-            || fields.Sum(f => layout.GetValueStorageSize(f.FieldType)) != size
+            (!isStatic && !isValueAddress && (target.Kind != ManagedValueKind.ObjectReference || offset < layout.ObjectHeaderSize))
+            || isValueAddress && target.Type is not { IsValueType: true }
+            || !layout.TryResolveCoveredFields(target.Type, isStatic, isValueAddress, offset, size, out var fields, target.Flag)
             || fields.Any(static f => f.Chain.Any(static field => Il2CppRuntimeLayout.IsExplicitLayout(field.DeclaringType)))
         )
             return false;
-        MemoryAndCallRecoverer.EmitZeroFieldStores(address, receiver, null, false, fields, layout, ref nextId, instructions);
+        MemoryAndCallRecoverer.EmitZeroFieldStores(address, receiver, null, isStatic, fields, layout, ref nextId, instructions);
         return true;
     }
 
@@ -2166,6 +2453,63 @@ internal static class GuardAndHelperRewriter
                 return vt;
         }
         return null;
+    }
+
+    private static bool TryEmitUnmanagedFill(
+        ulong address,
+        ImmutableArray<IrValue> arguments,
+        ImmutableArray<ManagedValueType> types,
+        DefUseIndex uses,
+        ImmutableArray<IrInstruction>.Builder instructions
+    )
+    {
+        if (arguments[1].Type != IrType.Int32 || arguments[2].Type != IrType.Int32 || !IsRawByteRange(arguments[0], types, uses))
+            return false;
+        instructions.Add(new IrMemoryFill(address, arguments[0], arguments[1], arguments[2]));
+        return true;
+    }
+
+    private static bool TryEmitUnmanagedCopy(
+        ulong address,
+        ImmutableArray<IrValue> arguments,
+        ImmutableArray<ManagedValueType> types,
+        DefUseIndex uses,
+        ImmutableArray<IrInstruction>.Builder instructions
+    )
+    {
+        if (arguments[2].Type != IrType.Int32 || !IsRawByteRange(arguments[0], types, uses) || !IsRawByteRange(arguments[1], types, uses))
+            return false;
+        instructions.Add(new IrMemoryCopy(address, arguments[0], arguments[1], arguments[2]));
+        return true;
+    }
+
+    private static bool IsRawByteRange(IrValue pointer, ImmutableArray<ManagedValueType> types, DefUseIndex uses)
+    {
+        var target = GetType(types, pointer);
+        if (
+            !(target is { Kind: ManagedValueKind.ByRef, Type: { } element } && (element.FullName == "System.Void" || IsFixedPrimitive(element)))
+            && target is not { Kind: ManagedValueKind.Scalar, Type.FullName: "System.IntPtr" or "System.UIntPtr" }
+        )
+            return false;
+        while (uses.GetDefinition(pointer).Instruction is IrPointerOffset offset)
+            pointer = offset.Pointer;
+        var definition = uses.GetDefinition(pointer);
+        if (
+            target.Kind == ManagedValueKind.ByRef
+            && target.Type.FullName != "System.Void"
+            && definition.Kind != ValueDefinitionKind.EntryParameter
+            && definition.Instruction is not IrArrayElementAddress
+        )
+            return false;
+        if (definition.Instruction is IrArrayElementAddress array && !IsFixedPrimitive(array.ElementType))
+            return false;
+        // A fixed-width primitive byref or native pointer denotes a raw byte range.
+        // Reference storage and open generic values require typed transfers or
+        // initialization so that CLR field layout and write barriers are preserved.
+        return true;
+
+        static bool IsFixedPrimitive(TypeInfo type) =>
+            type.IsPrimitive && !Il2CppRuntimeLayout.IsStructAggregate(type) && type.FullName is not ("System.IntPtr" or "System.UIntPtr");
     }
 
     private static bool TryEmitArrayClearOrFill(

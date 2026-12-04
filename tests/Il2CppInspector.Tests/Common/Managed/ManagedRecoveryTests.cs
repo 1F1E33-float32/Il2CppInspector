@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Frontends;
@@ -14,27 +15,64 @@ internal static partial class ManagedRecoveryTests
     internal static void Run(string binaryPath, string metadataPath)
     {
         VerifyInternalCallCaches();
+        VerifySpanSlices();
+        VerifyPinnableSpans();
+        VerifyPinnableReferences();
+        VerifyConstrainedRuntimeContracts();
+        VerifyClassInitHelperIdentity();
         using (var fixture = BuildFixture())
         {
             VerifyTypeLatticeAlgebra(fixture);
             VerifyGuardStaticsStringsAndTokens(fixture);
             VerifySharedClassInit(fixture);
+            VerifyClassInitReloads(fixture);
+            VerifyPrimitivePointerLoops(fixture);
             VerifySharedMetadataInit(fixture);
+            VerifyJoinedMetadataFlags(fixture);
             VerifyFieldsNestedStructsZeroStoresAndBarriers(fixture);
             VerifyAllocationDispatchAndDelegates(fixture);
             VerifyArraysBoxingCastsAndExceptions(fixture);
             VerifyStackSegregationAndReturnBuffers(fixture);
             VerifyStackSpillLiveness(fixture);
+            VerifyReturnBufferLiveness(fixture);
             VerifyStackLifetimes(fixture);
             VerifyAlignedStackOffsets(fixture);
             VerifyArrayDimensions(fixture);
             VerifyAggregateCopies(fixture);
+            VerifySharedGenericAddresses(fixture);
+            VerifySplitConstantStoreBounds(fixture);
+            VerifyPaddedScalarStores();
+            VerifyDiscardedAggregateReads(fixture);
+            VerifyArrayMemoryProjections(fixture);
             VerifyBulkStackCopyAndEscapeGuard(fixture);
+            using (var moveFixture = BuildFixture(memoryMoveFixture: true))
+            {
+                Check(
+                    moveFixture.Frontend.TryIdentifyHelper(
+                        moveFixture.Frontend.Translate(8).Body.Function,
+                        moveFixture.Recovery.Layout.HelperHints,
+                        out var moveHelper
+                    )
+                        && moveHelper.Kind == RuntimeHelperKind.MemoryMove,
+                    "A named memmove helper retains its overlap-safe contract during stack recovery"
+                );
+                VerifyBulkStackCopyAndEscapeGuard(moveFixture);
+            }
+            VerifyRawMemoryFills(fixture);
+            VerifyRawMemoryCopies(fixture);
+            VerifyBooleanSelections(fixture);
+            VerifyFixedBuffers();
+            VerifyFixedBufferSpans();
+            VerifyArrayStrides(fixture);
+            VerifySpanElements();
             VerifyPackedScalarsPaddingAndStructJoins(fixture);
             VerifyNativeLeafCalls(fixture);
             VerifyNativeControlFlow(fixture);
+            VerifyNativeClones();
             VerifyDirectInternalCall();
             VerifyMethodCodePointers(fixture);
+            VerifyInvokerCalls(fixture);
+            VerifyRuntimeSizedStorage(fixture);
             VerifyDelegateThunks(fixture);
             VerifyClassHierarchyChecks(fixture);
             VerifyDominatedUnboxAndReferenceJoinLoads(fixture);
@@ -43,6 +81,8 @@ internal static partial class ManagedRecoveryTests
             VerifyInlineInterfaceDispatch(fixture);
             VerifySharedGenericsRgctxAndOutcomes(fixture);
         }
+        VerifyRuntimeTypeShapes();
+        VerifyTrailingReturnBufferCalls();
         if (!string.IsNullOrEmpty(binaryPath) && !string.IsNullOrEmpty(metadataPath))
             VerifySample(binaryPath, metadataPath);
     }
@@ -90,6 +130,14 @@ internal static partial class ManagedRecoveryTests
 
         var identity = fixture.Methods["GenericUtil.Identity"];
         var other = fixture.Methods["GenericUtil.Uninstantiated"];
+        Check(
+            ManagedValueType.Join(
+                ManagedValueType.StackSlot(0, identity.GetGenericArguments()[0]),
+                ManagedValueType.StackSlot(1, other.GetGenericArguments()[0]),
+                objType
+            ) == ManagedValueType.Conflict,
+            "Joining stack addresses does not equate unrelated generic parameters with the same position"
+        );
         using var scope = GenericSubstitutionScope.Enter(identity, fixture.GenericIdentityInt);
         Check(
             fixture.Frontend.TryDescribeCallSignature(other.MakeGenericMethod(identity.GetGenericArguments()), out var signature)
@@ -161,6 +209,11 @@ internal static partial class ManagedRecoveryTests
 
     private static void VerifyNativeControlFlow(RecoveryFixture fixture)
     {
+        var nested = RecoverNestedNativeFrame(fixture);
+        Check(
+            nested.Status == RecoveryStatus.Complete && !AllInstructions(nested).Any(i => i is IrGlobalRead or IrGlobalWrite or IrDirectCall),
+            "Nested caller and callee native frames recover without retaining shared stack-pointer operations"
+        );
         var method = fixture.Methods["Widget.GuardStaticsAndTokens"];
         var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
         var result = new IrValue(native.ValueCount, IrType.Int32);
@@ -196,6 +249,61 @@ internal static partial class ManagedRecoveryTests
                 && !AllInstructions(recovered).Any(static i => i is IrGlobalRead or IrGlobalWrite or IrDirectCall),
             "Repeated native calls isolate each callee shadow frame and remap local slots without aliasing caller storage"
         );
+
+        var escaped = MethodAnalysis.Simplify(fixture.Frontend.Translate(fixture.Methods["Widget.EscapedStackAndTrap"]).Body).Body;
+        var input = new IrValue(0, IrType.Int32);
+        var literal = new IrValue(1, IrType.Int32);
+        var context = new IrValue(2, IrType.Int32);
+        var returned = new IrValue(3, IrType.Int32);
+        foreach (var flag in new ulong?[] { 0, 1, null })
+        {
+            var callSite = new IrMethodBody(
+                new(0, 0x1000, null, null, []),
+                new([IrType.Int32], [IrType.Int32]),
+                [],
+                [
+                    new(
+                        0,
+                        [input],
+                        [
+                            new IrConstant(1, literal, flag ?? 0),
+                            new IrConstant(2, context, 0),
+                            new IrDirectCall(
+                                3,
+                                escaped.Function with
+                                {
+                                    ManagedMethods = [],
+                                },
+                                escaped.Signature,
+                                [flag is null ? input : literal, context],
+                                [returned],
+                                false
+                            ),
+                        ],
+                        new IrReturn(4, [returned])
+                    ),
+                ],
+                4
+            );
+            ImmutableArray<ManagedValueType> types = [ManagedValueType.Scalar(fixture.LayoutType("System.Int32")), default, default, default];
+            ImmutableArray<ManagedLocalSlot> slots = [];
+            var expanded = new NativeControlFlowInliner().Rewrite(
+                callSite,
+                fixture.Frontend,
+                fixture.Recovery.Layout,
+                types,
+                ref slots,
+                callerMethod: method
+            );
+            IrVerifier.Verify(expanded, IrVerificationMode.Ssa);
+            Check(
+                flag == 0
+                    ? expanded.Blocks.Any(static b => b.Terminator is IrTrap)
+                        && !expanded.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrDirectCall or IrGlobalRead or IrGlobalWrite)
+                    : ReferenceEquals(callSite, expanded),
+                "Native preparation eliminates an unreachable escaping frame only for a proven zero argument and retains the selected trap"
+            );
+        }
     }
 
     private static void VerifyInternalCallCaches()
@@ -489,28 +597,31 @@ internal static partial class ManagedRecoveryTests
         var zeroWord = new IrValue(native.ValueCount + 1, IrType.Int32);
         var countOffset = (uint)method.DeclaringType.DeclaredFields.Single(static f => f.Name == "Count").Offset;
         var labelOffset = (uint)method.DeclaringType.DeclaredFields.Single(static f => f.Name == "Label").Offset;
-        RecoveryResult Clear(uint lastOffset) =>
-            fixture.Recovery.RecoverTranslatedBody(
+        RecoveryResult Clear(uint lastOffset, bool displaced = false, bool readBetween = false)
+        {
+            var delta = new IrValue(native.ValueCount + 2, IrType.Int32);
+            var pointer = new IrValue(native.ValueCount + 3, IrType.Int32);
+            var observed = new IrValue(native.ValueCount + 4, IrType.Int32);
+            var instructions = new List<IrInstruction>
+            {
+                new IrConstant(1, zero, 0),
+                new IrConstant(2, zeroWord, 0),
+                new IrConstant(2, delta, 4),
+                new IrNumeric(2, IrNumericOperation.Add, [args[0], delta], pointer),
+                new IrStore(3, new(0, displaced ? countOffset - 3 : countOffset + 1, 0, 4, false), displaced ? pointer : args[0], zeroWord),
+            };
+            if (readBetween)
+                instructions.Add(new IrLoad(3, new(0, countOffset, 2, 4, false), args[0], observed));
+            instructions.Add(new IrStore(4, new(0, lastOffset, 0, 8, false), args[0], zero));
+            return fixture.Recovery.RecoverTranslatedBody(
                 method,
                 native with
                 {
-                    ValueCount = native.ValueCount + 2,
-                    Blocks =
-                    [
-                        new(
-                            0,
-                            args,
-                            [
-                                new IrConstant(1, zero, 0),
-                                new IrConstant(2, zeroWord, 0),
-                                new IrStore(3, new(0, countOffset + 1, 0, 4, false), args[0], zeroWord),
-                                new IrStore(4, new(0, lastOffset, 0, 8, false), args[0], zero),
-                            ],
-                            new IrReturn(5, [zeroWord])
-                        ),
-                    ],
+                    ValueCount = native.ValueCount + 5,
+                    Blocks = [new(0, args, [.. instructions], new IrReturn(5, [readBetween ? observed : zeroWord]))],
                 }
             );
+        }
         var completeClear = Clear(countOffset);
         Check(
             completeClear.Status == RecoveryStatus.Complete
@@ -521,6 +632,90 @@ internal static partial class ManagedRecoveryTests
                     .SequenceEqual(["Count", "Label"])
                 && Clear(labelOffset + 1).Status == RecoveryStatus.Partial,
             "Overlapping zero stores can clear a complete scalar and reference, while a partial reference remains unresolved"
+        );
+
+        Check(
+            Clear(countOffset, displaced: true).Status == RecoveryStatus.Complete
+                && Clear(countOffset, readBetween: true).Status == RecoveryStatus.Partial,
+            "Overlapping clears recognize equivalent displaced bases but cannot cross an observable read"
+        );
+
+        RecoveryResult PackedFields(bool corruptReference, bool maskedJoin = false)
+        {
+            var extended = new IrValue(native.ValueCount, IrType.Int64);
+            var shift = new IrValue(native.ValueCount + 1, IrType.Int64);
+            var shifted = new IrValue(native.ValueCount + 2, IrType.Int64);
+            var lowBits = new IrValue(native.ValueCount + 3, IrType.Int64);
+            var packed = new IrValue(native.ValueCount + 4, IrType.Int64);
+            var spilled = new IrValue(native.ValueCount + 5, IrType.Int64);
+            var count = new IrValue(native.ValueCount + 6, IrType.Int32);
+            var joined = new IrValue(native.ValueCount + 7, IrType.Int64);
+            var lowMask = new IrValue(native.ValueCount + 8, IrType.Int64);
+            var highMask = new IrValue(native.ValueCount + 9, IrType.Int64);
+            var unknownLow = new IrValue(native.ValueCount + 10, IrType.Int64);
+            var merged = new IrValue(native.ValueCount + 11, IrType.Int64);
+            return fixture.Recovery.RecoverTranslatedBody(
+                method,
+                native with
+                {
+                    ValueCount = native.ValueCount + 12,
+                    Blocks =
+                    [
+                        new(
+                            0,
+                            args,
+                            [
+                                new IrNumeric(1, IrNumericOperation.ExtendUnsigned, [args[1]], extended),
+                                new IrConstant(2, shift, 32),
+                                new IrNumeric(3, IrNumericOperation.ShiftLeft, [extended, shift], shifted),
+                                new IrConstant(4, lowBits, corruptReference ? 0x100000003UL : 3UL),
+                                new IrNumeric(5, IrNumericOperation.Or, [shifted, lowBits], packed),
+                                .. maskedJoin ? Array.Empty<IrInstruction>() : [new IrSlotStore(6, 0, fixture.LayoutType("System.Int64"), packed)],
+                            ],
+                            maskedJoin ? new IrConditionalBranch(7, args[0], new(1, [packed]), new(2, [])) : new IrBranch(7, new(1, []))
+                        ),
+                        new(
+                            1,
+                            maskedJoin ? [joined] : [],
+                            [
+                                .. maskedJoin
+                                    ? new IrInstruction[]
+                                    {
+                                        new IrConstant(8, lowMask, uint.MaxValue),
+                                        new IrConstant(8, highMask, 0xFFFFFFFF00000000UL),
+                                        new IrNumeric(8, IrNumericOperation.And, [joined, lowMask], unknownLow),
+                                        new IrNumeric(8, IrNumericOperation.Or, [unknownLow, shifted], merged),
+                                        new IrNumeric(8, IrNumericOperation.And, [merged, highMask], spilled),
+                                    }
+                                    : [new IrSlotLoad(8, 0, fixture.LayoutType("System.Int64"), spilled)],
+                                new IrStore(9, new(0, countOffset, 2, 8, false), args[0], spilled),
+                                new IrLoad(10, new(0, countOffset, 2, 4, false), args[0], count),
+                            ],
+                            new IrReturn(11, [count])
+                        ),
+                        .. maskedJoin ? new IrBlock[] { new(2, [], [], new IrBranch(12, new(1, [lowBits]))) } : [],
+                    ],
+                }
+            );
+        }
+        var packedFields = PackedFields(false);
+        Check(
+            packedFields.Status == RecoveryStatus.Complete
+                && AllInstructions(packedFields)
+                    .OfType<IrFieldStore>()
+                    .Any(s => s.FieldChain[^1].Name == "Label" && s.Value == packedFields.Body.Body.Blocks[0].Parameters[1])
+                && !AllInstructions(packedFields).Any(i => i is IrSlotLoad or IrSlotStore)
+                && PackedFields(true).Status == RecoveryStatus.Partial,
+            "Spilled packed fields retain the original object reference; bitwise modification of a reference word stays unresolved"
+        );
+
+        var maskedFields = PackedFields(false, maskedJoin: true);
+        Check(
+            maskedFields.Status == RecoveryStatus.Complete
+                && AllInstructions(maskedFields)
+                    .OfType<IrFieldStore>()
+                    .Any(s => s.FieldChain[^1].Name == "Label" && s.Value == maskedFields.Body.Body.Blocks[0].Parameters[1]),
+            "A fully masked unknown join word cannot hide the surviving original object reference"
         );
 
         Check(
@@ -823,6 +1018,64 @@ internal static partial class ManagedRecoveryTests
                 && !frontend.TryIdentifyHelper(frontend.Translate(2).Body.Function, hints, out _),
             "Method RGCTX initialization requires the matching MethodInfo token, generic context and class image provenance"
         );
+
+        {
+            var metadataContext = new IrValue(0, IrType.Int32);
+            var initial = new IrValue(1, IrType.Int32);
+            var initialized = new IrValue(2, IrType.Int32);
+            var reloaded = new IrValue(3, IrType.Int32);
+            var joined = new IrValue(4, IrType.Int32);
+            var metadataMethod = fixture.GenericIdentityInt;
+            var initializer = frontend.Translate(1).Body.Function;
+            ImmutableArray<ManagedValueType> metadataTypes = [ManagedValueType.MethodPointer(metadataMethod), default, default, default, default];
+            IrMethodBody MetadataReload(bool wrongOffset = false, bool wrongEdge = false, uint memory = 0) =>
+                new(
+                    initializer,
+                    new([IrType.Int32], [IrType.Int32]),
+                    [],
+                    [
+                        new(
+                            0,
+                            [metadataContext],
+                            [new IrLoad(1, new(memory, (uint)hints.MethodRgctxDataOffset, 2, 4, false), metadataContext, initial)],
+                            new IrConditionalBranch(2, initial, new(2, [initial]), new(1, []))
+                        ),
+                        new(
+                            1,
+                            [],
+                            [
+                                new IrDirectCall(3, initializer, new([IrType.Int32], [IrType.Int32]), [metadataContext], [initialized], false),
+                                new IrLoad(
+                                    4,
+                                    new(memory, (uint)(hints.MethodRgctxDataOffset + (wrongOffset ? 4 : 0)), 2, 4, false),
+                                    metadataContext,
+                                    reloaded
+                                ),
+                            ],
+                            new IrBranch(5, new(2, [wrongEdge ? initialized : reloaded]))
+                        ),
+                        new(2, [joined], [], new IrReturn(6, [joined])),
+                    ],
+                    5
+                );
+            var reloadGuard = MetadataReload();
+            var folded = GuardAndHelperRewriter.FoldMethodMetadataGuards(reloadGuard, frontend, fixture.Recovery.Layout, metadataTypes);
+            IrVerifier.Verify(folded, IrVerificationMode.Ssa);
+            Check(
+                !ReferenceEquals(folded, reloadGuard)
+                    && !folded.Blocks.Any(b => b.Terminator is IrConditionalBranch)
+                    && !folded.Blocks.SelectMany(b => b.Instructions).OfType<IrDirectCall>().Any(),
+                "Method metadata initialization folds a slow-path reload of the same RGCTX field"
+            );
+            foreach (var rejected in new[] { MetadataReload(wrongOffset: true), MetadataReload(wrongEdge: true), MetadataReload(memory: 1) })
+                Check(
+                    ReferenceEquals(
+                        rejected,
+                        GuardAndHelperRewriter.FoldMethodMetadataGuards(rejected, frontend, fixture.Recovery.Layout, metadataTypes)
+                    ),
+                    "Metadata guard folding preserves another field, a different joined value and another linear memory"
+                );
+        }
 
         var method = fixture.Methods["BaseWidget.Eval"];
         var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;

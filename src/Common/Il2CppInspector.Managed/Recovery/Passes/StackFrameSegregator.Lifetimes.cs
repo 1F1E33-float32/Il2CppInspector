@@ -137,7 +137,9 @@ internal static partial class StackFrameSegregator
             )
                 return false;
             var first = allSlots.Count;
-            var assigned = groupSlots.Select(s => s with { SlotIndex = first + s.SlotIndex }).ToImmutableArray();
+            // Adjacent cells within one lifetime retain their physical relation;
+            // another lifetime at the same offsets must not make rebasing ambiguous.
+            var assigned = groupSlots.Select(s => s with { SlotIndex = first + s.SlotIndex, FrameId = slotsByRoot.Count }).ToImmutableArray();
             slotsByRoot.Add(root, assigned);
             allSlots.AddRange(assigned);
         }

@@ -4,6 +4,7 @@ using Il2CppInspector.Managed.Frontends;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Managed.Recovery.Layout;
 using Il2CppInspector.Managed.Recovery.Types;
+using Il2CppInspector.Reflection;
 
 namespace Il2CppInspector.Managed.Recovery.Passes;
 
@@ -18,7 +19,8 @@ internal sealed class NativeControlFlowInliner
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> types,
         ref ImmutableArray<ManagedLocalSlot> localSlots,
-        bool onlyTraps = false
+        bool onlyTraps = false,
+        MethodBase callerMethod = null
     )
     {
         if (body.Blocks.Length > 512 || body.Blocks.Sum(static b => b.Instructions.Length) > 4096)
@@ -69,33 +71,36 @@ internal sealed class NativeControlFlowInliner
                 if (beforeTrap && native.Blocks.Any(static b => b.Terminator is IrReturn))
                     continue;
                 var count = native.Blocks.Sum(static b => b.Instructions.Length);
-                if (count > 96 || count + 1 > _instructionBudget)
+                if (count > 96)
                     continue;
-                var slots = ImmutableArray<ManagedLocalSlot>.Empty;
-                if (native.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrGlobalRead or IrGlobalWrite))
-                {
-                    if (
-                        body.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrGlobalRead or IrGlobalWrite)
-                        || !TrySegregateNativeFrame(native, call, frontend, layout, types, out native, out slots)
-                    )
-                        continue;
-                }
+                var constants = ManagedTypePropagation.BuildConstantMap(body);
+                native = MethodAnalysis.SpecializeParameters(
+                    native,
+                    [.. call.Arguments.Select(v => constants.TryGetValue(v.Id, out var c) ? (ulong?)c : null)]
+                );
+                if (!TryPrepareNativeBody(native, call, frontend, layout, types, callerMethod, out native, out var slots))
+                    continue;
+                count = native.Blocks.Sum(static b => b.Instructions.Length);
+                if (count + 1 > _instructionBudget)
+                    continue;
                 _instructionBudget -= count + 1;
                 _expanded.Add((call.Target.Identity, call.Address));
                 var slotBase = localSlots.Length;
-                localSlots = localSlots.AddRange(slots.Select(s => s with { SlotIndex = s.SlotIndex + slotBase }));
+                var frame = localSlots.IsEmpty ? 0 : localSlots.Max(static s => s.FrameId) + 1;
+                localSlots = localSlots.AddRange(slots.Select(s => s with { SlotIndex = s.SlotIndex + slotBase, FrameId = s.FrameId + frame }));
                 return Inline(body, block, index, call, native, slotBase);
             }
         }
         return body;
     }
 
-    private static bool TrySegregateNativeFrame(
+    private static bool TryPrepareNativeBody(
         IrMethodBody body,
         IrDirectCall call,
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> callerTypes,
+        MethodBase callerMethod,
         out IrMethodBody segregated,
         out ImmutableArray<ManagedLocalSlot> slots
     )
@@ -126,20 +131,40 @@ internal sealed class NativeControlFlowInliner
             )
             .ToImmutableArray();
         var signature = new AbiMethodSignature(parameters, layout.SystemVoidType, null, false);
+        var entryTypes = call
+            .Arguments.Select(arg =>
+                callerTypes[arg.Id] is { Kind: ManagedValueKind.StackSlotAddress } slot ? ManagedValueType.ByRef(slot.Type) : callerTypes[arg.Id]
+            )
+            .ToImmutableArray();
         segregated = body;
         slots = [];
         for (var iteration = 0; iteration < 16; iteration++)
         {
-            var types = ManagedTypePropagation.Analyze(segregated, null, frontend, layout, signature);
             var previous = segregated;
-            (segregated, slots) = StackFrameSegregator.Segregate(segregated, frontend, layout, types, separateLifetimes: true);
-            segregated = RecoveryFinalizer.SimplifyGraph(segregated);
-            if (!segregated.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrGlobalRead or IrGlobalWrite))
-                return true;
+            if (callerMethod is not null)
+                segregated = GuardAndHelperRewriter.Rewrite(segregated, callerMethod, frontend, layout, signature, entryTypes);
+            var types = ManagedTypePropagation.Analyze(segregated, null, frontend, layout, signature, entryTypes: entryTypes);
+            if (segregated.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrGlobalRead or IrGlobalWrite))
+                (segregated, slots) = StackFrameSegregator.Segregate(
+                    segregated,
+                    frontend,
+                    layout,
+                    types,
+                    separateLifetimes: true,
+                    existingSlots: slots
+                );
+            if (callerMethod is not null)
+            {
+                types = ManagedTypePropagation.Analyze(segregated, null, frontend, layout, signature, entryTypes: entryTypes);
+                (segregated, _) = MemoryAndCallRecoverer.Recover(segregated, frontend, layout, types);
+            }
             if (ReferenceEquals(segregated, previous))
                 break;
+            segregated = RecoveryFinalizer.SimplifyGraph(segregated);
         }
-        return false;
+        // Budget the operations actually inserted, after dead frame traffic and
+        // runtime guards have been removed using the call site's argument types.
+        return !segregated.Blocks.SelectMany(static b => b.Instructions).Any(static i => i is IrGlobalRead or IrGlobalWrite);
     }
 
     private static IrMethodBody Inline(IrMethodBody body, IrBlock caller, int callIndex, IrDirectCall call, IrMethodBody native, int slotBase)

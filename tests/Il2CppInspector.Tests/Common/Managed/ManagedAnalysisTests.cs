@@ -1,6 +1,4 @@
 using System.Buffers.Binary;
-using System.Collections.Immutable;
-using System.Text.Json;
 using Il2CppInspector.Managed.Analysis;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Analysis.DataFlow;
@@ -22,10 +20,59 @@ internal static partial class ManagedAnalysisTests
         VerifyDataFlowAndSimplification();
         VerifySelectedAddressEffects();
         VerifyDominatedConditions();
+        VerifySpecializedParameters();
+        VerifyPackedWordProjections();
         if (!string.IsNullOrEmpty(specificationDirectory))
             VerifySpecification(specificationDirectory);
         if (!string.IsNullOrEmpty(binaryPath))
             VerifySample(binaryPath, metadataPath);
+    }
+
+    private static void VerifySpecializedParameters()
+    {
+        var flag = new IrValue(0, IrType.Int32);
+        var value = new IrValue(1, IrType.Int32);
+        var one = new IrValue(2, IrType.Int32);
+        var sum = new IrValue(3, IrType.Int32);
+        var joined = new IrValue(4, IrType.Int32);
+        var body = new IrMethodBody(
+            DummyTarget(91),
+            new([IrType.Int32, IrType.Int32], [IrType.Int32]),
+            [],
+            [
+                new(0, [flag, value], [new IrGlobalWrite(1, 0, value)], new IrConditionalBranch(2, flag, new(1, []), new(2, []))),
+                new(1, [], [new IrGlobalWrite(3, 1, value)], new IrTrap(4)),
+                new(2, [], [new IrConstant(5, one, 1), new IrNumeric(6, IrNumericOperation.Add, [value, one], sum)], new IrBranch(7, new(3, [sum]))),
+                new(3, [joined], [new IrGlobalWrite(8, 1, joined)], new IrReturn(9, [joined])),
+            ],
+            5
+        );
+        foreach (var selected in new ulong[] { 0, 1, uint.MaxValue })
+        {
+            var specialized = MethodAnalysis.SpecializeParameters(body, [selected, null]);
+            Check(
+                specialized.Signature == body.Signature
+                    && specialized.Blocks[0].Parameters.SequenceEqual(body.Blocks[0].Parameters)
+                    && !specialized.Blocks.Any(static b => b.Terminator is IrConditionalBranch)
+                    && specialized.Blocks.Any(static b => b.Terminator is IrTrap) == (selected != 0)
+                    && new ulong[] { 0, 17, int.MaxValue, uint.MaxValue }.All(input =>
+                        ExecutionEquals(
+                            Evaluate(body, [selected, input], initialGlobals: [10, 20]),
+                            Evaluate(specialized, [selected, input], initialGlobals: [10, 20])
+                        )
+                    ),
+                "Call-site specialization preserves the ABI, selected traps, arithmetic and ordered effects for zero and nonzero arguments"
+            );
+        }
+        var unknown = MethodAnalysis.SpecializeParameters(body, [null, 17]);
+        Check(
+            unknown.Blocks.Any(static b => b.Terminator is IrConditionalBranch)
+                && unknown.Blocks.Any(static b => b.Terminator is IrTrap)
+                && new ulong[] { 0, 1 }.All(input =>
+                    ExecutionEquals(Evaluate(body, [input, 17], initialGlobals: [10, 20]), Evaluate(unknown, [input, 17], initialGlobals: [10, 20]))
+                ),
+            "Specializing another argument retains both paths and their effects when the branch condition remains unknown"
+        );
     }
 
     private static void VerifyDominatedConditions()

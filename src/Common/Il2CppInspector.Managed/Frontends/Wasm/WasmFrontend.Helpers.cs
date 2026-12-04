@@ -158,12 +158,7 @@ public sealed partial class WasmFrontend : IManagedFrontend
                 return false;
             }
             var returnsVoid = concreteReturn is null || concreteReturn.FullName == "System.Void";
-            var trailingReturnBuffer =
-                !returnsVoid
-                && (
-                    GenericSubstitutionScope.IsFullySharedGenericPlaceholder(concreteReturn)
-                    || (concreteReturn.IsValueType && GenericSubstitutionScope.ContainsFullySharedGenericPlaceholder(concreteReturn))
-                );
+            var trailingReturnBuffer = !returnsVoid && HasVariableSizedStorage(concreteReturn);
             var leadingReturnBuffer = !returnsVoid && !trailingReturnBuffer && UsesReturnBuffer(concreteReturn);
             var returnBuffer = leadingReturnBuffer || trailingReturnBuffer;
             IrType? nativeReturn = !returnsVoid && !returnBuffer ? NativeType(concreteReturn) : null;
@@ -557,7 +552,7 @@ public sealed partial class WasmFrontend : IManagedFrontend
             return new(RuntimeHelperKind.ObjectNew, fnIndex, "il2cpp_object_new");
 
         // 12. RuntimeClassInit: (Il2CppClass* klass) -> void
-        if (sig.Parameters is [IrType.Int32] && sig.Results.IsEmpty && IsRuntimeClassInitPattern(body, hints))
+        if (sig.Parameters is [IrType.Int32] && sig.Results.IsEmpty && IsRuntimeClassInitPattern(body, hints, depth))
             return new(RuntimeHelperKind.RuntimeClassInit, fnIndex, "il2cpp_runtime_class_init");
 
         return new(RuntimeHelperKind.None, fnIndex, string.Empty);
@@ -744,7 +739,11 @@ public sealed partial class WasmFrontend : IManagedFrontend
             return false;
 
         var wrapper = TryGetCachedHelperBody((uint)call.Target.Identity);
-        if (wrapper?.Blocks is not [{ Terminator: IrReturn { Values: [var returned] } } entry])
+        if (wrapper is null || !wrapper.Signature.Parameters.SequenceEqual(call.Signature.Parameters))
+            return false;
+        if (wrapper.Blocks.Length > 1)
+            wrapper = MethodAnalysis.SpecializeParameters(wrapper, [.. call.Arguments.Select(tryGetConstant)]);
+        if (wrapper.Blocks is not [{ Terminator: IrReturn { Values: [var returned] } } entry])
             return false;
 
         var definitions = new DefUseIndex(wrapper);
@@ -1091,10 +1090,46 @@ public sealed partial class WasmFrontend : IManagedFrontend
         return loadsInstanceSize && !hasMultiply;
     }
 
-    private static bool IsRuntimeClassInitPattern(IrMethodBody body, RuntimeHelperLayoutHints hints) =>
-        hints.ClassCctorFinishedOffset > 0
-        && body.Blocks.SelectMany(static b => b.Instructions)
-            .Any(i => i is IrLoad { Access.Offset: var off } && off == (uint)hints.ClassCctorFinishedOffset);
+    private bool IsRuntimeClassInitPattern(IrMethodBody body, RuntimeHelperLayoutHints hints, int depth)
+    {
+        if (hints.ClassCctorFinishedOffset <= 0)
+            return false;
+        var argument = body.Blocks[0].Parameters[0];
+        var instructions = body.Blocks.SelectMany(static b => b.Instructions).ToArray();
+        var reads = instructions
+            .OfType<IrLoad>()
+            .Where(i => i.Access is { MemoryIndex: 0, Width: 4 } && i.Access.Offset == (uint)hints.ClassCctorFinishedOffset && i.Pointer == argument)
+            .ToArray();
+        if (reads.Length == 0)
+            return false;
+        if (
+            instructions
+                .OfType<IrStore>()
+                .Any(i =>
+                    i.Access is { MemoryIndex: 0, Width: 4 } && i.Access.Offset == (uint)hints.ClassCctorFinishedOffset && i.Pointer == argument
+                )
+        )
+            return true;
+        // An inline fast-path wrapper may delegate the write to the actual
+        // initializer, but must forward the same class and contain no other work.
+        return body.Blocks.Length == 3
+            && reads is [var flag]
+            && body.Blocks[0].Instructions is [IrLoad]
+            && body.Blocks[0].Terminator is IrConditionalBranch { Condition: var condition, WhenTrue: var fast, WhenFalse: var slow }
+            && condition == flag.Result
+            && fast.Arguments.IsEmpty
+            && slow.Arguments.IsEmpty
+            && body.Blocks.Single(b => b.Id == fast.Target) is { Instructions.IsEmpty: true, Terminator: IrReturn { Values.IsEmpty: true } }
+            && body.Blocks.Single(b => b.Id == slow.Target)
+                is {
+                    Instructions: [IrDirectCall { Arguments: [var forwarded], Results.IsEmpty: true } call],
+                    Terminator: IrBranch { Edge: var exit }
+                }
+            && forwarded == argument
+            && exit.Target == fast.Target
+            && exit.Arguments.IsEmpty
+            && ClassifyHelper((uint)call.Target.Identity, hints, depth + 1).Kind == RuntimeHelperKind.RuntimeClassInit;
+    }
 
     private static RuntimeHelperKind ClassifyByName(string name) =>
         name switch
@@ -1117,6 +1152,7 @@ public sealed partial class WasmFrontend : IManagedFrontend
             "il2cpp_gc_wbarrier_set_field" or "il2cpp_codegen_write_barrier" => RuntimeHelperKind.GcWriteBarrier,
             "memcpy" or "emscripten_memcpy_big" or "emscripten_memcpy_js" => RuntimeHelperKind.MemoryCopy,
             "memset" or "il2cpp_codegen_memset" => RuntimeHelperKind.MemoryZero,
+            "memmove" => RuntimeHelperKind.MemoryMove,
             "il2cpp_raise_exception" or "il2cpp_codegen_raise_exception" or "__cxa_throw" => RuntimeHelperKind.RaiseException,
             "il2cpp_codegen_raise_profile_exception" => RuntimeHelperKind.RaiseProfileException,
             "il2cpp_codegen_raise_null_reference_exception" => RuntimeHelperKind.RaiseNullReferenceException,

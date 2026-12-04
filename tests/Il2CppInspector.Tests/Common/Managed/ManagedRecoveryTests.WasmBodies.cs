@@ -15,7 +15,10 @@ internal static partial class ManagedRecoveryTests
         uint strInvalidCastEx,
         bool internalCallFixture,
         bool directInternalCall,
-        bool noreturnAcceptFieldToken
+        bool noreturnAcceptFieldToken,
+        bool memoryMoveFixture,
+        int classInitPattern,
+        bool nativeCloneFixture
     )
     {
         // Function type signatures in section 1:
@@ -121,7 +124,13 @@ internal static partial class ManagedRecoveryTests
 
         var exportSection = Bytes(w =>
         {
-            U(w, 3);
+            U(w, memoryMoveFixture ? 4u : 3u);
+            if (memoryMoveFixture)
+            {
+                Name(w, "memmove");
+                w.Write((byte)0);
+                U(w, 8);
+            }
             Name(w, "il2cpp_type_get_object");
             w.Write((byte)0);
             U(w, 14);
@@ -843,6 +852,98 @@ internal static partial class ManagedRecoveryTests
                 }
             ),
         };
+
+        if (nativeCloneFixture)
+        {
+            definedTypes = [.. definedTypes, 4];
+            bodies.Add(
+                Code(
+                    [],
+                    static w =>
+                    {
+                        LocalGet(w, 0);
+                        Load32(w, 12);
+                        LocalGet(w, 1);
+                        w.Write((byte)0x6A);
+                    }
+                )
+            );
+            funcSection = Bytes(w =>
+            {
+                U(w, (uint)definedTypes.Length);
+                foreach (var type in definedTypes)
+                    U(w, type);
+            });
+        }
+        if (classInitPattern is 3 or 4)
+        {
+            definedTypes = [.. definedTypes, 1];
+            bodies.Add(
+                Code(
+                    [],
+                    w =>
+                    {
+                        LocalGet(w, 0);
+                        Load32(w, cctorFinishedOff);
+                        w.Write(new byte[] { 0x45, 0x04, 0x40 });
+                        if (classInitPattern == 3)
+                            LocalGet(w, 0);
+                        else
+                            I32Const(w, 0);
+                        Call(w, 5);
+                        w.Write((byte)0x0B);
+                    }
+                )
+            );
+            funcSection = Bytes(w =>
+            {
+                U(w, (uint)definedTypes.Length);
+                foreach (var type in definedTypes)
+                    U(w, type);
+            });
+        }
+        if (classInitPattern is 1 or 2)
+            bodies[5 - 3] = Code(
+                [],
+                w =>
+                {
+                    if (classInitPattern == 1)
+                    {
+                        LocalGet(w, 0);
+                        I32Const(w, 77);
+                        Store32(w, 0);
+                        I32Const(w, (int)UsageTypeWidget);
+                        Load32(w, 0);
+                    }
+                    else
+                        LocalGet(w, 0);
+                    Load32(w, cctorFinishedOff);
+                    w.Write((byte)0x1A);
+                }
+            );
+        if (classInitPattern == 5)
+        {
+            definedTypes = [.. definedTypes, 4];
+            bodies.Add(
+                Code(
+                    [],
+                    w =>
+                    {
+                        LocalGet(w, 0);
+                        Load32(w, staticFieldsOff);
+                        Load32(w, 0);
+                        LocalGet(w, 1);
+                        w.Write((byte)0x6A);
+                    }
+                )
+            );
+            funcSection = Bytes(w =>
+            {
+                U(w, (uint)definedTypes.Length);
+                foreach (var type in definedTypes)
+                    U(w, type);
+            });
+        }
 
         if (noreturnAcceptFieldToken)
             bodies[28 - 3] = Code(

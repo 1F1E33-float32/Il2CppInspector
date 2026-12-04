@@ -22,36 +22,36 @@ internal static partial class AggregateCopyRecoverer
     )
     {
         rewritten = body;
-        if (
-            load.Access is not { MemoryIndex: 0, Width: 4 or 8 }
-            || defs.GetUses(load.Result) is not [{ Kind: ValueUseKind.InstructionOperand, BlockId: var id, InstructionIndex: var storeIndex }]
-            || id == block.Id && storeIndex <= loadIndex
-        )
+        if (load.Access is not { MemoryIndex: 0, Width: 2 or 4 or 8 } || defs.GetUses(load.Result).IsEmpty)
             return false;
-        var storeBlock = id == block.Id ? block : body.Blocks.First(b => b.Id == id);
-        if (
-            storeBlock.Instructions[storeIndex] is not IrStore store
-            || store.Pointer == load.Result
-            || store.Value != load.Result
-            || store.Access.MemoryIndex != 0
-            || store.Access.Width != load.Access.Width
-        )
-            return false;
+        var targets = new List<(IrBlock Block, int Index, IrStore Store, AddressExpression Address, IrValue Root)>();
+        foreach (var use in defs.GetUses(load.Result))
+        {
+            if (use.Kind != ValueUseKind.InstructionOperand || use.BlockId == block.Id && use.InstructionIndex <= loadIndex)
+                return false;
+            var targetBlock = body.Blocks.First(b => b.Id == use.BlockId);
+            if (
+                targetBlock.Instructions[use.InstructionIndex] is not IrStore store
+                || store.Pointer == load.Result
+                || store.Value != load.Result
+                || store.Access.MemoryIndex != 0
+                || store.Access.Width != load.Access.Width
+            )
+                return false;
+            var address = AddressAnalysis.DecomposeMemoryAccess(store.Access, store.Pointer, defs);
+            if (address.Base is not { } root)
+                return false;
+            targets.Add((targetBlock, use.InstructionIndex, store, address, root));
+        }
         var from = AddressAnalysis.DecomposeMemoryAccess(load.Access, load.Pointer, defs);
-        var to = AddressAnalysis.DecomposeMemoryAccess(store.Access, store.Pointer, defs);
-        if (from.Base is not { } src || to.Base is not { } dst)
+        if (from.Base is not { } src)
             return false;
+        var to = targets[0].Address;
+        var dst = targets[0].Root;
         var source = types[src.Id];
         var destination = types[dst.Id];
-        if (
-            !(
-                source.Type?.IsArray == true
-                || destination.Type?.IsArray == true
-                || source.Kind == ManagedValueKind.StaticFieldsPointer
-                || destination.Kind == ManagedValueKind.StaticFieldsPointer
-            )
-        )
-            return false;
+        if (TryCopyObjectFields(out rewritten))
+            return true;
         var structType = ElementOrReferent(source) ?? ElementOrReferent(destination);
         if (!Il2CppRuntimeLayout.IsStructAggregate(structType) || Il2CppRuntimeLayout.IsExplicitLayout(structType))
             return false;
@@ -60,7 +60,7 @@ internal static partial class AggregateCopyRecoverer
             return false;
         var next = body.ValueCount;
         var reads = new List<IrInstruction>();
-        var writes = new List<IrInstruction>();
+        var replacements = new Dictionary<(int Block, int Index), List<IrInstruction>>();
         // Resolve the indexed or standalone value first. Its displacement within the
         // struct identifies the start of the containing field on the other side.
         var relative = RelativeOffset(from, source) ?? RelativeOffset(to, destination);
@@ -69,20 +69,18 @@ internal static partial class AggregateCopyRecoverer
             || offset < 0
             || offset > size - load.Access.Width
             || !TryAddress(from, source, src, offset, load.Address, reads, out var readAt)
-            || !TryAddress(to, destination, dst, offset, store.Address, writes, out var writeAt)
         )
             return false;
-        if (offset == 0 && size == load.Access.Width)
+        var whole = offset == 0 && size == load.Access.Width;
+        var values = new List<(ImmutableArray<FieldInfo> Chain, IrValue Value)>();
+        if (whole)
         {
             var value = new IrValue(next++, IrType.Aggregate);
             if (reads.LastOrDefault() is IrArrayElementAddress sourceElement)
                 reads[^1] = new IrArrayLoad(load.Address, sourceElement.Array, sourceElement.Index, structType, value);
             else
                 reads.Add(new IrIndirectLoad(load.Address, readAt, structType, value));
-            if (writes.LastOrDefault() is IrArrayElementAddress destinationElement)
-                writes[^1] = new IrArrayStore(store.Address, destinationElement.Array, destinationElement.Index, structType, value);
-            else
-                writes.Add(new IrIndirectStore(store.Address, writeAt, structType, value));
+            values.Add(([], value));
         }
         else
         {
@@ -95,24 +93,141 @@ internal static partial class AggregateCopyRecoverer
             {
                 var value = new IrValue(next++, FieldIrType(fieldType, layout.PointerSize));
                 reads.Add(new IrFieldLoad(load.Address, readAt, chain, value));
-                writes.Add(new IrFieldStore(store.Address, writeAt, chain, value));
+                values.Add((chain, value));
             }
         }
-        // Snapshot the fields at the original read. The destination may alias the
-        // source or may only be calculated after an intervening call or store.
-        var instructions = storeBlock.Instructions.ToBuilder();
-        instructions.RemoveAt(storeIndex);
-        instructions.InsertRange(storeIndex, writes);
-        var blocks = body.Blocks;
-        if (id != block.Id)
+        foreach (var target in targets)
         {
-            blocks = blocks.Replace(storeBlock, storeBlock with { Instructions = instructions.ToImmutable() });
-            instructions = block.Instructions.ToBuilder();
+            var writes = new List<IrInstruction>();
+            var store = target.Store;
+            if (!TryAddress(target.Address, types[target.Root.Id], target.Root, offset, store.Address, writes, out var writeAt))
+                return false;
+            if (whole)
+            {
+                var value = values[0].Value;
+                if (writes.LastOrDefault() is IrArrayElementAddress element)
+                    writes[^1] = new IrArrayStore(store.Address, element.Array, element.Index, structType, value);
+                else
+                    writes.Add(new IrIndirectStore(store.Address, writeAt, structType, value));
+            }
+            else
+                foreach (var (chain, value) in values)
+                    writes.Add(new IrFieldStore(store.Address, writeAt, chain, value));
+            replacements.Add((target.Block.Id, target.Index), writes);
         }
-        instructions.RemoveAt(loadIndex);
-        instructions.InsertRange(loadIndex, reads);
-        rewritten = body with { ValueCount = next, Blocks = blocks.Replace(block, block with { Instructions = instructions.ToImmutable() }) };
+        // Snapshot once at the native read, including when several conditional
+        // destinations reuse it after calls or writes that may alias the source.
+        replacements.Add((block.Id, loadIndex), reads);
+        rewritten = body with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                .. body.Blocks.Select(b =>
+                    b with
+                    {
+                        Instructions =
+                        [
+                            .. b.Instructions.SelectMany(
+                                (i, index) => replacements.TryGetValue((b.Id, index), out var replacement) ? replacement : new[] { i }.AsEnumerable()
+                            ),
+                        ],
+                    }
+                ),
+            ],
+        };
         return true;
+
+        bool TryCopyObjectFields(out IrMethodBody result)
+        {
+            result = body;
+            if (!TryFields(from, source, out var sourceFields))
+                return false;
+            var destinationFields = new List<ImmutableArray<(ImmutableArray<FieldInfo> Chain, TypeInfo FieldType)>>();
+            foreach (var target in targets)
+            {
+                var targetType = types[target.Root.Id];
+                if (!TryFields(target.Address, targetType, out var fields) || fields.Length != sourceFields.Length)
+                    return false;
+                for (var i = 0; i < fields.Length; i++)
+                {
+                    if (
+                        fields[i].FieldType != sourceFields[i].FieldType
+                        || !layout.TryGetInstanceFieldChainOffset(source.Type, sourceFields[i].Chain, out var sourceOffset)
+                        || !layout.TryGetInstanceFieldChainOffset(targetType.Type, fields[i].Chain, out var targetOffset)
+                        || sourceOffset - from.Offset != targetOffset - target.Address.Offset
+                    )
+                        return false;
+                }
+                destinationFields.Add(fields);
+            }
+            // LLVM may combine adjacent reference and scalar fields into one
+            // native word. Snapshot all fields at the load, before any intervening
+            // calls or writes, and keep each store on its original control path.
+            var nextValue = body.ValueCount;
+            var values = sourceFields.Select(f => new IrValue(nextValue++, FieldIrType(f.FieldType, layout.PointerSize))).ToArray();
+            var replacements = new Dictionary<(int Block, int Index), ImmutableArray<IrInstruction>>
+            {
+                [(block.Id, loadIndex)] = [.. sourceFields.Select((f, i) => (IrInstruction)new IrFieldLoad(load.Address, src, f.Chain, values[i]))],
+            };
+            for (var i = 0; i < targets.Count; i++)
+            {
+                var target = targets[i];
+                replacements.Add(
+                    (target.Block.Id, target.Index),
+                    [.. destinationFields[i].Select((f, j) => (IrInstruction)new IrFieldStore(target.Store.Address, target.Root, f.Chain, values[j]))]
+                );
+            }
+            result = body with
+            {
+                ValueCount = nextValue,
+                Blocks =
+                [
+                    .. body.Blocks.Select(b =>
+                        b with
+                        {
+                            Instructions =
+                            [
+                                .. b.Instructions.SelectMany(
+                                    (instruction, index) => replacements.TryGetValue((b.Id, index), out var replacement) ? replacement : [instruction]
+                                ),
+                            ],
+                        }
+                    ),
+                ],
+            };
+            return true;
+        }
+
+        bool TryFields(
+            AddressExpression address,
+            ManagedValueType type,
+            out ImmutableArray<(ImmutableArray<FieldInfo> Chain, TypeInfo FieldType)> fields
+        )
+        {
+            fields = [];
+            if (
+                address.Index is not null
+                || type is not { Kind: ManagedValueKind.ObjectReference, Type: { IsArray: false, IsValueType: false } }
+                || Il2CppRuntimeLayout.IsExplicitLayout(type.Type)
+                || !layout.TryResolveCoveredFields(type.Type, false, false, address.Offset, load.Access.Width, out fields)
+                || fields.Any(static f => f.Chain.Any(static member => Il2CppRuntimeLayout.IsExplicitLayout(member.DeclaringType)))
+            )
+                return false;
+            var end = address.Offset;
+            foreach (var (chain, fieldType) in fields)
+            {
+                if (
+                    !layout.TryGetInstanceFieldChainOffset(type.Type, chain, out var offset)
+                    || offset < end
+                    || offset > end && !layout.IsPurePaddingRange(type.Type, false, false, end, checked((int)(offset - end)))
+                )
+                    return false;
+                end = offset + layout.GetValueStorageSize(fieldType);
+            }
+            var remaining = address.Offset + load.Access.Width - end;
+            return remaining == 0 || remaining > 0 && layout.IsPurePaddingRange(type.Type, false, false, end, checked((int)remaining));
+        }
 
         static TypeInfo ElementOrReferent(ManagedValueType t) =>
             t switch

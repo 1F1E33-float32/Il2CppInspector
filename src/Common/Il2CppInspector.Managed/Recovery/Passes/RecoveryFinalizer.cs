@@ -13,7 +13,7 @@ using Il2CppInspector.Reflection;
 namespace Il2CppInspector.Managed.Recovery.Passes;
 
 /// <summary>Lowers entry ABI parameters, wraps remaining native operations with diagnostics and verifies SSA invariants.</summary>
-internal static class RecoveryFinalizer
+internal static partial class RecoveryFinalizer
 {
     public static RecoveryResult Finalize(
         MethodBase method,
@@ -36,6 +36,18 @@ internal static class RecoveryFinalizer
             preTypes
         );
         working = SweepDeadRuntimePointerLoads(abiLowered, method, frontend, layout, nativeSignature: null, out _, managedParameters);
+        while (true)
+        {
+            var types = ManagedTypePropagation.Analyze(working, method, frontend, layout, managedParameters: managedParameters);
+            var normalized = NormalizePackedValueJoins(working, types, layout, ref finalSlots);
+            if (ReferenceEquals(working, normalized))
+                break;
+            working = normalized;
+        }
+        working = NormalizeBooleanSelects(
+            working,
+            ManagedTypePropagation.Analyze(working, method, frontend, layout, managedParameters: managedParameters)
+        );
 
         var diagnostics = ImmutableArray.CreateBuilder<RecoveryDiagnostic>();
         if (hasUnloweredAbiParams)
@@ -91,6 +103,112 @@ internal static class RecoveryFinalizer
         current = InstructionSimplifier.FoldTrivialBlockParameters(current, out _);
         current = DeadCodeEliminator.Eliminate(current);
         return current;
+    }
+
+    internal static IrMethodBody NormalizeBooleanSelects(IrMethodBody body, ImmutableArray<ManagedValueType> types)
+    {
+        var uses = new DefUseIndex(body);
+        var blocks = body.Blocks.ToDictionary(static b => b.Id);
+        var cfg = new ControlFlowGraph(body);
+        var booleanJoins = new HashSet<int>();
+        foreach (var block in body.Blocks.Skip(1))
+            for (var p = 0; p < block.Parameters.Length; p++)
+            {
+                var parameter = block.Parameters[p];
+                if (
+                    parameter.Type == IrType.Int32
+                    && types[parameter.Id].Kind == ManagedValueKind.Conflict
+                    && !uses.GetUses(parameter).IsEmpty
+                    && uses.GetUses(parameter)
+                        .All(u =>
+                            u.Kind == ValueUseKind.TerminatorCondition && blocks[u.BlockId].Terminator is IrConditionalBranch
+                            || u.Kind == ValueUseKind.InstructionOperand
+                                && blocks[u.BlockId].Instructions[u.InstructionIndex] is IrNumeric { Operation: IrNumericOperation.EqualZero }
+                        )
+                    && cfg.GetIncomingEdges(block.Id).All(e => IsTruthOperand(types[e.Edge.Arguments[p].Id]))
+                )
+                    booleanJoins.Add(parameter.Id);
+            }
+        var next = body.ValueCount;
+        var changed = false;
+        var result = ImmutableArray.CreateBuilder<IrBlock>(body.Blocks.Length);
+        foreach (var block in body.Blocks)
+        {
+            var instructions = ImmutableArray.CreateBuilder<IrInstruction>();
+            foreach (var instruction in block.Instructions)
+            {
+                if (
+                    instruction is not IrSelect select
+                    || select.Result.Type is not (IrType.Int32 or IrType.Int64)
+                    || types[select.Result.Id].Kind != ManagedValueKind.Conflict
+                    || !IsTruthOperand(types[select.WhenTrue.Id])
+                    || !IsTruthOperand(types[select.WhenFalse.Id])
+                    || uses.GetUses(select.Result).IsEmpty
+                    || !uses.GetUses(select.Result)
+                        .All(u => u.Kind == ValueUseKind.TerminatorCondition && blocks[u.BlockId].Terminator is IrConditionalBranch)
+                )
+                {
+                    instructions.Add(instruction);
+                    continue;
+                }
+                // Wasm selects can mix an object address with an integer sentinel.
+                // Only a truth test observes this result, so each arm can retain its
+                // managed representation and contribute its nonzero predicate.
+                var zero = new IrValue(next++, select.Result.Type);
+                var whenTrue = new IrValue(next++, IrType.Int32);
+                var whenFalse = new IrValue(next++, IrType.Int32);
+                var predicate = new IrValue(next++, IrType.Int32);
+                instructions.Add(new IrConstant(select.Address, zero, 0));
+                instructions.Add(new IrNumeric(select.Address, IrNumericOperation.NotEqual, [select.WhenTrue, zero], whenTrue));
+                instructions.Add(new IrNumeric(select.Address, IrNumericOperation.NotEqual, [select.WhenFalse, zero], whenFalse));
+                instructions.Add(select with { WhenTrue = whenTrue, WhenFalse = whenFalse, Result = predicate });
+                foreach (var use in uses.GetUses(select.Result))
+                {
+                    var consumer = blocks[use.BlockId];
+                    blocks[use.BlockId] = consumer with { Terminator = ((IrConditionalBranch)consumer.Terminator) with { Condition = predicate } };
+                }
+                changed = true;
+            }
+            var source = blocks[block.Id];
+            blocks[block.Id] = source with
+            {
+                Terminator = source.Terminator switch
+                {
+                    IrBranch branch => branch with { Edge = Edge(branch.Edge) },
+                    IrConditionalBranch branch => branch with { WhenTrue = Edge(branch.WhenTrue), WhenFalse = Edge(branch.WhenFalse) },
+                    IrSwitch branch => branch with { Cases = [.. branch.Cases.Select(Edge)], Default = Edge(branch.Default) },
+                    _ => source.Terminator,
+                },
+            };
+            result.Add(block with { Instructions = instructions.ToImmutable() });
+
+            IrEdge Edge(IrEdge edge)
+            {
+                var arguments = edge.Arguments.ToBuilder();
+                for (var p = 0; p < arguments.Count; p++)
+                {
+                    if (!booleanJoins.Contains(blocks[edge.Target].Parameters[p].Id))
+                        continue;
+                    var zero = new IrValue(next++, IrType.Int32);
+                    var predicate = new IrValue(next++, IrType.Int32);
+                    instructions.Add(new IrConstant(block.Terminator.Address, zero, 0));
+                    instructions.Add(new IrNumeric(block.Terminator.Address, IrNumericOperation.NotEqual, [arguments[p], zero], predicate));
+                    arguments[p] = predicate;
+                    changed = true;
+                }
+                return edge with { Arguments = arguments.ToImmutable() };
+            }
+        }
+        return changed ? body with { Blocks = [.. result.Select(b => b with { Terminator = blocks[b.Id].Terminator })], ValueCount = next } : body;
+
+        static bool IsTruthOperand(ManagedValueType type) =>
+            type.Kind
+                is ManagedValueKind.ObjectReference
+                    or ManagedValueKind.ByRef
+                    or ManagedValueKind.StackSlotAddress
+                    or ManagedValueKind.Null
+                    or ManagedValueKind.ZeroConstant
+            || type is { Kind: ManagedValueKind.Scalar, Type.FullName: not ("System.Single" or "System.Double" or "System.Decimal") };
     }
 
     internal static IrMethodBody SweepDeadRuntimePointerLoads(
@@ -270,6 +388,21 @@ internal static class RecoveryFinalizer
 
         var baseKind = types[baseVal.Id].Kind;
         if (
+            load.Access.MemoryIndex == 0
+            && baseKind is ManagedValueKind.Value or ManagedValueKind.StackSlotAddress
+            && types[baseVal.Id].Type is { } valueType
+            && Il2CppRuntimeLayout.IsStructAggregate(valueType)
+            && !Il2CppRuntimeLayout.IsExplicitLayout(valueType)
+            && addr.Offset >= 0
+            && addr.Offset <= layout.GetValueStorageSize(valueType) - load.Access.Width
+        )
+        {
+            // Copies can leave unused packed reads of references and padding.
+            // A local or by-value aggregate already supplies valid storage; its
+            // discarded native bits need no integer representation in the CLR.
+            return true;
+        }
+        if (
             baseKind
             is ManagedValueKind.ClassPointer
                 or ManagedValueKind.MethodPointer
@@ -437,11 +570,25 @@ internal static class RecoveryFinalizer
             if (binding.Role != AbiParameterRole.Parameter || !binding.PassedByAddress || !Il2CppRuntimeLayout.IsStructAggregate(binding.ManagedType))
                 continue;
             var parameter = entryParams[index];
-            if (!working.Blocks.Any(b => IrSemantics.GetEdges(b.Terminator).Any(e => e.Arguments.Contains(parameter))))
+            if (
+                !working.Blocks.Any(b =>
+                    IrSemantics.GetEdges(b.Terminator).Any(e => e.Arguments.Contains(parameter))
+                    || b.Instructions.OfType<IrManagedCall>()
+                        .Any(call =>
+                            call.Receiver == parameter
+                            || call.Arguments.Where(
+                                    (argument, i) =>
+                                        argument == parameter
+                                        && call.Method.DeclaredParameters[i].ParameterType is { IsByRef: true } or { IsPointer: true }
+                                )
+                                .Any()
+                        )
+                )
+            )
                 continue;
             // The native ABI passes a by-value struct through a pointer. Once
-            // that pointer joins another address, retain a local copy instead of
-            // merging the managed value itself with a managed byref.
+            // that pointer joins another address or is passed to a managed call,
+            // retain one local copy so address identity and mutations survive.
             var slotIndex = slots.Length;
             var size = layout.GetValueStorageSize(binding.ManagedType);
             var frameOffset = slots.IsEmpty ? 0 : slots.Max(static s => s.FrameOffset + s.ByteSize);

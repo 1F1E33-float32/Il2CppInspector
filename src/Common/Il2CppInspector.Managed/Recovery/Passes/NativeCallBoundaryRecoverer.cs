@@ -64,7 +64,7 @@ internal sealed class NativeCallBoundaryRecoverer(IManagedFrontend frontend)
                     var distance = 0;
                     if (!method.IsStatic)
                     {
-                        var thisIndex = candidate.Signature.UsesReturnBuffer ? 1 : 0;
+                        var thisIndex = candidate.Signature.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0;
                         var receiver = types[call.Arguments[thisIndex].Id];
                         if (receiver.Type is null)
                             continue;

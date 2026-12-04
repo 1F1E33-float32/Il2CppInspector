@@ -65,7 +65,7 @@ internal static partial class MemoryAndCallRecoverer
                     || slotLoad.Pointer != spec
                     || !frontend.TryDescribeCallSignature(method, out var signature)
                     || call.Arguments.Length != signature.Parameters.Length
-                    || call.Arguments[signature.UsesReturnBuffer ? 1 : 0] != header.Pointer
+                    || call.Arguments[signature.Parameters[0].Role == AbiParameterRole.ReturnBuffer ? 1 : 0] != header.Pointer
                     || GetType(types, header.Pointer) is not { Kind: ManagedValueKind.ObjectReference, Type: var receiverType }
                     || !ManagedValueType.IsAssignableToClassOrInterface(receiverType, method.DeclaringType)
                     || method.Definition.Slot == ushort.MaxValue

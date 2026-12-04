@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
+using Il2CppInspector.Managed.Analysis.ControlFlow;
 using Il2CppInspector.Managed.Analysis.DataFlow;
 using Il2CppInspector.Managed.Analysis.Simplification;
 using Il2CppInspector.Managed.Analysis.Ssa;
@@ -14,14 +15,159 @@ namespace Il2CppInspector.Managed.Recovery.Passes;
 /// <summary>Segregates non-escaping shadow-stack frame accesses into typed managed local variable slots.</summary>
 internal static partial class StackFrameSegregator
 {
-    private readonly record struct TypedAccessHint(int Offset, int Size, TypeInfo Type, bool AddressTaken);
+    private readonly record struct TypedAccessHint(int Offset, int Size, TypeInfo Type, bool AddressTaken, bool OutputOnly = false);
 
-    public static (IrMethodBody Body, ImmutableArray<ManagedLocalSlot> Slots) Segregate(
+    internal static IrMethodBody PromoteScalarSlots(IrMethodBody body, ImmutableArray<ManagedLocalSlot> slots = default)
+    {
+        var candidates = new Dictionary<int, IrType>();
+        var addressed = new HashSet<int>();
+        foreach (var instruction in body.Blocks.SelectMany(static b => b.Instructions))
+        {
+            if (instruction is IrSlotAddress address)
+                addressed.Add(address.SlotIndex);
+            else if (instruction is IrSlotLoad load)
+            {
+                if (
+                    load.SlotType.FullName == "System.Int32" && load.Result.Type == IrType.Int32
+                    || load.SlotType.FullName == "System.Int64" && load.Result.Type == IrType.Int64
+                )
+                    candidates[load.SlotIndex] = load.Result.Type;
+            }
+        }
+        foreach (var slot in addressed)
+            candidates.Remove(slot);
+        if (candidates.Count > 0)
+        {
+            var uses = new DefUseIndex(body);
+            var nativeFrames = new Dictionary<IrInstruction, HashSet<int>>(ReferenceEqualityComparer.Instance);
+            var framesBySlot = slots.IsDefault ? [] : slots.ToDictionary(static s => s.SlotIndex, static s => s.FrameId);
+            foreach (var call in body.Blocks.SelectMany(static b => b.Instructions).Where(static i => i is IrDirectCall or IrIndirectCall))
+            foreach (var operand in IrSemantics.GetOperands(call))
+            {
+                var pointer = AddressAnalysis.DecomposePointer(operand, uses);
+                if (pointer.Base is not { } root || uses.GetDefinition(root).Instruction is not IrSlotAddress address)
+                    continue;
+                if (!framesBySlot.TryGetValue(address.SlotIndex, out var frame))
+                    return body;
+                if (!nativeFrames.TryGetValue(call, out var frames))
+                    nativeFrames.Add(call, frames = []);
+                frames.Add(frame);
+            }
+            // An unexpanded native helper can access adjacent cells through one
+            // slot address. A load before that call, or after an explicit overwrite,
+            // still has a valid SSA value; a load of possibly changed bytes does not.
+            if (nativeFrames.Count > 0)
+            {
+                var frameSlots = framesBySlot
+                    .Where(p => candidates.ContainsKey(p.Key))
+                    .GroupBy(static p => p.Value)
+                    .ToDictionary(static g => g.Key, static g => g.Select(static p => p.Key).ToArray());
+                var cfg = new ControlFlowGraph(body);
+                var outgoing = body.Blocks.ToDictionary(static b => b.Id, static _ => new HashSet<int>());
+                bool changed;
+                do
+                {
+                    changed = false;
+                    foreach (var id in cfg.ReversePostOrder)
+                    {
+                        var state = Incoming(id);
+                        foreach (var instruction in cfg.GetBlock(id).Instructions)
+                            Transfer(instruction, state);
+                        if (!state.SetEquals(outgoing[id]))
+                        {
+                            outgoing[id] = state;
+                            changed = true;
+                        }
+                    }
+                } while (changed);
+                foreach (var id in cfg.ReversePostOrder)
+                {
+                    var state = Incoming(id);
+                    foreach (var instruction in cfg.GetBlock(id).Instructions)
+                    {
+                        if (instruction is IrSlotLoad load && state.Contains(load.SlotIndex))
+                            candidates.Remove(load.SlotIndex);
+                        Transfer(instruction, state);
+                    }
+                }
+
+                HashSet<int> Incoming(int id) => [.. cfg.GetPredecessorIds(id).SelectMany(p => outgoing[p])];
+
+                void Transfer(IrInstruction instruction, HashSet<int> state)
+                {
+                    if (nativeFrames.TryGetValue(instruction, out var frames))
+                        foreach (var frame in frames)
+                            if (frameSlots.TryGetValue(frame, out var members))
+                                state.UnionWith(members);
+                    if (instruction is IrSlotStore store)
+                        state.Remove(store.SlotIndex);
+                }
+            }
+        }
+        foreach (var instruction in body.Blocks.SelectMany(static b => b.Instructions))
+        {
+            if (instruction is IrSlotStore store && candidates.TryGetValue(store.SlotIndex, out var type) && store.Value.Type != type)
+                candidates.Remove(store.SlotIndex);
+        }
+        if (candidates.Count == 0)
+            return body;
+        var locals = ImmutableArray.CreateBuilder<IrLocalGroup>();
+        for (var index = 0; index < body.Signature.Parameters.Length; index++)
+            locals.Add(new((uint)index, 1, body.Signature.Parameters[index], true));
+        var indices = new Dictionary<int, uint>();
+        var next = (uint)body.Signature.Parameters.Length;
+        foreach (var (slot, type) in candidates)
+        {
+            indices.Add(slot, next);
+            locals.Add(new(next++, 1, type, false));
+        }
+        // A scalar slot whose address never escapes has the same semantics as an
+        // SSA local, including loop joins and zero initialization. Promotion exposes
+        // packed-word provenance that would otherwise be hidden by spill reloads.
+        return MethodSimplifier.Simplify(
+            body with
+            {
+                Locals = locals.ToImmutable(),
+                Blocks =
+                [
+                    .. body.Blocks.Select(b =>
+                        b with
+                        {
+                            Parameters = b.Id == body.Blocks[0].Id ? [] : b.Parameters,
+                            Instructions =
+                            [
+                                .. b.Id == body.Blocks[0].Id
+                                    ? b.Parameters.Select((p, index) => (IrInstruction)new IrLocalRead(b.Terminator.Address, (uint)index, p))
+                                    : [],
+                                .. b.Instructions.Select(i =>
+                                    i switch
+                                    {
+                                        IrSlotLoad load when indices.TryGetValue(load.SlotIndex, out var index) => (IrInstruction)
+                                            new IrLocalRead(load.Address, index, load.Result),
+                                        IrSlotStore store when indices.TryGetValue(store.SlotIndex, out var index) => new IrLocalWrite(
+                                            store.Address,
+                                            index,
+                                            store.Value
+                                        ),
+                                        _ => i,
+                                    }
+                                ),
+                            ],
+                        }
+                    ),
+                ],
+            }
+        );
+    }
+
+    private static (IrMethodBody Body, ImmutableArray<ManagedLocalSlot> Slots) SegregateFixedFrame(
         IrMethodBody body,
         IManagedFrontend frontend,
         Il2CppRuntimeLayout layout,
         ImmutableArray<ManagedValueType> valueTypes,
-        bool separateLifetimes = false
+        bool separateLifetimes,
+        int firstSlot,
+        int frameId
     )
     {
         if (frontend.StackPointerGlobalIndex is not { } spGlobal || body.Blocks.IsEmpty)
@@ -36,6 +182,41 @@ internal static partial class StackFrameSegregator
         var maxVal = Math.Max(body.ValueCount - 1, ManagedTypePropagation.ComputeMaxValueId(body));
         var normalizedBody = body.ValueCount <= maxVal ? body with { ValueCount = maxVal + 1 } : body;
         var defUse = new DefUseIndex(normalizedBody);
+        var spWrites = normalizedBody.Blocks.SelectMany(static b => b.Instructions).OfType<IrGlobalWrite>().Where(g => g.Index == spGlobal).ToArray();
+        if (
+            spWrites.All(w => w.Value == spOld)
+            && defUse
+                .GetUses(spOld)
+                .All(u =>
+                    u.Kind == ValueUseKind.InstructionOperand
+                    && normalizedBody.Blocks.Single(b => b.Id == u.BlockId).Instructions[u.InstructionIndex]
+                        is IrGlobalWrite { Index: var index, Value: var value }
+                    && index == spGlobal
+                    && value == spOld
+                )
+        )
+        {
+            // Once all runtime-sized allocations are CLR locals, only the saved
+            // incoming SP and its epilogues can remain. No fixed frame exists.
+            return (
+                normalizedBody with
+                {
+                    Blocks =
+                    [
+                        .. normalizedBody.Blocks.Select(b =>
+                            b with
+                            {
+                                Instructions =
+                                [
+                                    .. b.Instructions.Where(i => !ReferenceEquals(i, spReads[0]) && !(i is IrGlobalWrite w && w.Index == spGlobal)),
+                                ],
+                            }
+                        ),
+                    ],
+                },
+                []
+            );
+        }
         var alignment = frontend.StackPointerAlignment;
         if (alignment > 1)
         {
@@ -77,8 +258,6 @@ internal static partial class StackFrameSegregator
                     []
                 );
         }
-        var spWrites = normalizedBody.Blocks.SelectMany(static b => b.Instructions).OfType<IrGlobalWrite>().Where(g => g.Index == spGlobal).ToArray();
-
         IrValue? framePtr = null;
         var frameSize = 0;
         if (spWrites.Length > 0)
@@ -157,7 +336,7 @@ internal static partial class StackFrameSegregator
                 && copyCall.Target.ManagedMethods.IsEmpty
                 && stackOffsets.TryGetValue(copyCall.Arguments[0].Id, out var copyDstOff)
                 && frontend.TryIdentifyHelper(copyCall.Target, layout.HelperHints, out var copyHelper)
-                && copyHelper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryZero
+                && copyHelper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryMove or RuntimeHelperKind.MemoryZero
             )
             {
                 stackOffsets[copyRes.Id] = copyDstOff;
@@ -175,6 +354,7 @@ internal static partial class StackFrameSegregator
         }
 
         var hints = new List<TypedAccessHint>();
+        var pointerSpills = new HashSet<IrInstruction>(ReferenceEqualityComparer.Instance);
         var rawAccesses = new List<(int Offset, int Width, TypeInfo ValueHint)>();
         var memoryUses = new Dictionary<IrInstruction, ImmutableArray<StackMemoryAccess>>(ReferenceEqualityComparer.Instance);
         var memoryHints = new Dictionary<IrInstruction, ImmutableArray<TypedAccessHint>>(ReferenceEqualityComparer.Instance);
@@ -197,7 +377,7 @@ internal static partial class StackFrameSegregator
                 else if (inst is IrStore store && stackOffsets.TryGetValue(store.Pointer.Id, out var storeBase))
                 {
                     if (stackOffsets.ContainsKey(store.Value.Id))
-                        return (body, []);
+                        pointerSpills.Add(store);
                     var off = storeBase + store.Access.Offset;
                     if (store.Access.MemoryIndex != 0 || off < 0 || off + store.Access.Width > frameSize)
                         return (body, []);
@@ -266,7 +446,7 @@ internal static partial class StackFrameSegregator
                                     .Select(h => new StackMemoryAccess(
                                         h.Offset,
                                         h.Size,
-                                        inst is not (IrIndirectStore or IrInitValue),
+                                        !h.OutputOnly && inst is not (IrIndirectStore or IrInitValue),
                                         inst is not IrIndirectLoad
                                     )),
                             ]
@@ -288,6 +468,42 @@ internal static partial class StackFrameSegregator
 
         if (hints.Count == 0 && rawAccesses.Count == 0 && spWrites.Length == 0)
             return (body, []);
+
+        if (pointerSpills.Count > 0)
+        {
+            // Invoker argument vectors can become write-only after the call is
+            // recovered. Remove pointer spills only when no frame access observes
+            // their cells; observed pointers still require alias analysis.
+            if (
+                pointerSpills.Any(spill =>
+                    memoryUses.Values.Any(accesses =>
+                        accesses.Any(access =>
+                            access.Reads
+                            && access.Offset < memoryUses[spill][0].Offset + memoryUses[spill][0].Width
+                            && memoryUses[spill][0].Offset < access.Offset + access.Width
+                        )
+                    )
+                )
+            )
+                return (body, []);
+            return (
+                DeadCodeEliminator.Eliminate(
+                    normalizedBody with
+                    {
+                        Blocks =
+                        [
+                            .. normalizedBody.Blocks.Select(block =>
+                                block with
+                                {
+                                    Instructions = [.. block.Instructions.Where(i => !pointerSpills.Contains(i))],
+                                }
+                            ),
+                        ],
+                    }
+                ),
+                []
+            );
+        }
 
         CollectCopyHints(
             normalizedBody,
@@ -313,6 +529,9 @@ internal static partial class StackFrameSegregator
         }
 
         Dictionary<IrInstruction, ImmutableArray<ManagedLocalSlot>> lifetimeSlots = null;
+        var splitScalars = SplitWideScalarStores(normalizedBody, hints, memoryUses, layout, valueTypes);
+        if (!ReferenceEquals(splitScalars, normalizedBody))
+            return (splitScalars, []);
         if (
             (
                 !TryPartitionSlots(hints, rawAccesses, frameSize, layout, out var slots)
@@ -326,6 +545,17 @@ internal static partial class StackFrameSegregator
         )
             return (body, []);
 
+        if (firstSlot != 0 || frameId != 0)
+        {
+            var remapped = slots.ToDictionary(
+                static slot => slot.SlotIndex,
+                slot => slot with { SlotIndex = slot.SlotIndex + firstSlot, FrameId = slot.FrameId + frameId }
+            );
+            slots = [.. slots.Select(slot => remapped[slot.SlotIndex])];
+            if (lifetimeSlots is not null)
+                foreach (var instruction in lifetimeSlots.Keys.ToArray())
+                    lifetimeSlots[instruction] = [.. lifetimeSlots[instruction].Select(slot => remapped[slot.SlotIndex])];
+        }
         var rewritten = RewriteFrameAccesses(normalizedBody, spGlobal, slots, stackOffsets, constants, layout, lifetimeSlots);
         var cleaned = DeadCodeEliminator.Eliminate(rewritten);
         return (cleaned, slots);
@@ -530,6 +760,7 @@ internal static partial class StackFrameSegregator
                     && zeroOff >= 0
                     && zeroOff + (long)zLen <= frameSize;
 
+            case RuntimeHelperKind.MemoryMove when call.Arguments.Length == 3:
             case RuntimeHelperKind.MemoryCopy when call.Arguments.Length == 3:
                 if (stackOffsets.ContainsKey(call.Arguments[2].Id) || !constants.TryGetValue(call.Arguments[2].Id, out var cLen))
                     return false;
@@ -648,7 +879,7 @@ internal static partial class StackFrameSegregator
             var size = layout.GetValueStorageSize(slotType);
             if (size <= 0 || off < 0 || off + size > frameSize)
                 return false;
-            hints.Add(new((int)off, size, slotType, true));
+            hints.Add(new((int)off, size, slotType, true, binding.Role == AbiParameterRole.ReturnBuffer));
         }
         return true;
     }
@@ -775,11 +1006,11 @@ internal static partial class StackFrameSegregator
             inst is IrDirectCall { Arguments: [var hDst, var hArg1, var hLen] } call
             && call.Target.ManagedMethods.IsEmpty
             && frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
-            && helper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryZero
+            && helper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryMove or RuntimeHelperKind.MemoryZero
         )
         {
             dst = hDst;
-            if (helper.Kind == RuntimeHelperKind.MemoryCopy)
+            if (helper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryMove)
                 src = hArg1;
             lenVal = hLen;
         }

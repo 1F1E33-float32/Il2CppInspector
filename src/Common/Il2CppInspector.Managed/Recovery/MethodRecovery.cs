@@ -28,6 +28,7 @@ public sealed class MethodRecovery
     private Dictionary<MethodBase, ImmutableArray<MethodBase>> _genericInstantiations;
     private readonly Lock _genericIndexLock = new();
     private readonly NativeCallBoundaryRecoverer _nativeCallBoundaries;
+    private readonly NativeMethodCloneRecoverer _nativeMethodClones;
 
     public IManagedFrontend Frontend { get; }
     public Il2CppRuntimeLayout Layout { get; }
@@ -44,6 +45,7 @@ public sealed class MethodRecovery
         _nativeCallBoundaries = new(frontend);
         Layout = layout ?? new Il2CppRuntimeLayout(frontend.TypeModel);
         Layout.ResolveRuntimeTypeGlobals(frontend);
+        _nativeMethodClones = new(frontend, Layout);
     }
 
     internal void PrepareSharedTranslations(IEnumerable<MethodBase> candidateMethods)
@@ -301,6 +303,18 @@ public sealed class MethodRecovery
                     working = RecoveryFinalizer.SimplifyGraph(disjointOffsets);
                     valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
                 }
+                var alignedArrays = MemoryAccessNormalizer.NormalizeAlignedArrayAddresses(working, Layout, valueTypes);
+                if (!ReferenceEquals(alignedArrays, working))
+                {
+                    working = alignedArrays;
+                    valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
+                }
+                var pinnableReferences = MemoryAndCallRecoverer.RecoverPinnableSpanReferences(working, valueTypes, Layout, method);
+                if (!ReferenceEquals(pinnableReferences, working))
+                {
+                    working = pinnableReferences;
+                    continue;
+                }
                 var selectedAddresses = MemoryAccessNormalizer.SplitSelectedAddresses(working, valueTypes);
                 if (!ReferenceEquals(selectedAddresses, working))
                 {
@@ -315,12 +329,15 @@ public sealed class MethodRecovery
                 }
                 // Runtime helpers and generic contexts can expose typed stack uses only after
                 // earlier rewrites. Retry segregation once those uses become available.
-                if (localSlots.IsEmpty)
+                var beforeSegregation = working;
+                (working, localSlots) = StackFrameSegregator.Segregate(working, Frontend, Layout, valueTypes, existingSlots: localSlots);
+                if (!ReferenceEquals(working, beforeSegregation))
+                    valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
+                var rebased = StackFrameSegregator.RebaseSlotAccesses(working, localSlots, Layout);
+                if (!ReferenceEquals(rebased, working))
                 {
-                    var previous = working;
-                    (working, localSlots) = StackFrameSegregator.Segregate(working, Frontend, Layout, valueTypes);
-                    if (!ReferenceEquals(working, previous))
-                        valueTypes = ManagedTypePropagation.Analyze(working, method, Frontend, Layout, nativeSignature);
+                    working = rebased;
+                    continue;
                 }
                 var copied = AggregateCopyRecoverer.Rewrite(working, Layout, valueTypes, nativeSignature);
                 if (!ReferenceEquals(copied, working))
@@ -328,7 +345,7 @@ public sealed class MethodRecovery
                     working = copied;
                     continue;
                 }
-                var expanded = nativeInliner.Rewrite(working, Frontend, Layout, valueTypes, ref localSlots, onlyTraps: true);
+                var expanded = nativeInliner.Rewrite(working, Frontend, Layout, valueTypes, ref localSlots, onlyTraps: true, callerMethod: method);
                 if (!ReferenceEquals(expanded, working))
                 {
                     working = expanded;
@@ -375,15 +392,31 @@ public sealed class MethodRecovery
                         }
                     }
                     if (ReferenceEquals(working, before))
+                        working = StackFrameSegregator.PromoteScalarSlots(working, localSlots);
+                    if (ReferenceEquals(working, before))
+                        working = MemoryAndCallRecoverer.RecoverProjectedFieldLoads(working, valueTypes, Layout);
+                    if (ReferenceEquals(working, before))
+                        working = MemoryAndCallRecoverer.RecoverSpanElementAccesses(working, valueTypes, Layout, method);
+                    if (ReferenceEquals(working, before))
+                        working = MemoryAndCallRecoverer.RecoverSlicedSpans(working, valueTypes, Layout, method, nativeSignature);
+                    if (ReferenceEquals(working, before))
+                        working = MemoryAndCallRecoverer.RecoverExtendedReferenceJoins(working, valueTypes);
+                    if (ReferenceEquals(working, before))
                         working = MemoryAndCallRecoverer.RecoverMergedSpans(working, valueTypes, Layout, method, ref localSlots);
                     if (ReferenceEquals(working, before))
                         working = GuardAndHelperRewriter.RecoverArrayElementTypeTest(working, Frontend, Layout, valueTypes);
+                    if (ReferenceEquals(working, before))
+                        working = GuardAndHelperRewriter.RecoverNullAccesses(working, valueTypes, Layout);
+                    if (ReferenceEquals(working, before))
+                        working = GuardAndHelperRewriter.RefineCastAliases(working, valueTypes);
                     if (ReferenceEquals(working, before))
                         working = GuardAndHelperRewriter.RefineCheckedReceivers(working, valueTypes);
                     if (ReferenceEquals(working, before))
                         working = NativeLeafInliner.Rewrite(working, Frontend, Layout, valueTypes);
                     if (ReferenceEquals(working, before))
-                        working = nativeInliner.Rewrite(working, Frontend, Layout, valueTypes, ref localSlots);
+                        working = nativeInliner.Rewrite(working, Frontend, Layout, valueTypes, ref localSlots, callerMethod: method);
+                    if (ReferenceEquals(working, before))
+                        working = _nativeMethodClones.Rewrite(working, valueTypes, method);
                     if (ReferenceEquals(working, before))
                     {
                         // Eliminating unused metadata reads can expose guards and

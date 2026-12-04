@@ -387,7 +387,12 @@ internal sealed class GenericSubstitutionScope : IDisposable
     }
 
     internal static bool IsFullySharedGenericPlaceholder(TypeInfo type) =>
-        type is { Namespace: "Unity.IL2CPP.Metadata", BaseName: "__Il2CppFullySharedGenericType" or "__Il2CppFullySharedGenericStructType" };
+        type
+            is {
+                HasElementType: false,
+                Namespace: "Unity.IL2CPP.Metadata",
+                BaseName: "__Il2CppFullySharedGenericType" or "__Il2CppFullySharedGenericStructType"
+            };
 
     internal static bool ContainsFullySharedGenericPlaceholder(TypeInfo type)
     {

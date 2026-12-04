@@ -30,7 +30,7 @@ public sealed partial class WasmFrontend
         var returnType = method is MethodInfo info ? info.ReturnType : null;
         var concreteReturn = Concrete(returnType);
         var returnsVoid = concreteReturn is null || concreteReturn.FullName == "System.Void";
-        var hasFsharedReturn = !returnsVoid && GenericSubstitutionScope.ContainsFullySharedGenericPlaceholder(concreteReturn);
+        var hasFsharedReturn = !returnsVoid && HasVariableSizedStorage(concreteReturn);
         var trailingReturnBuffer = hasFsharedReturn && signature.Results.IsEmpty;
         var leadingReturnBuffer = !returnsVoid && !hasFsharedReturn && UsesReturnBuffer(concreteReturn);
         var returnBuffer = leadingReturnBuffer || trailingReturnBuffer;
@@ -119,6 +119,28 @@ public sealed partial class WasmFrontend
 
     private static bool UsesReturnBuffer(TypeInfo type) =>
         GenericSubstitutionScope.IsFullySharedGenericPlaceholder(type) || (IsAggregate(type) && ScalarElement(type) is null);
+
+    private static bool HasVariableSizedStorage(TypeInfo type)
+    {
+        var visiting = new HashSet<TypeInfo>();
+        return Visit(type);
+
+        bool Visit(TypeInfo current)
+        {
+            if (GenericSubstitutionScope.IsFullySharedGenericPlaceholder(current) || current.IsGenericParameter)
+                return true;
+            if (current.HasElementType || !current.IsValueType || !current.IsGenericType)
+                return false;
+            if (!visiting.Add(current))
+                throw new NotSupportedException($"WebAssembly ABI type '{current.FullName}' has recursive value storage.");
+            // TypeRuntimeStorage.RuntimeFieldLayoutInner examines instance fields,
+            // not generic arguments: references and pointers to a shared T still
+            // have fixed storage, including inside another value-type field.
+            var variable = current.DeclaredFields.Any(field => !field.IsStatic && Visit(field.FieldType));
+            visiting.Remove(current);
+            return variable;
+        }
+    }
 
     private static bool PassedByAddress(TypeInfo type) => type.IsByRef || UsesReturnBuffer(type);
 

@@ -21,8 +21,8 @@ public sealed record RecoveryDiagnostic(ulong Address, string Message);
 /// <summary>Maps an entry block parameter in a recovered body to its managed receiver or declared parameter.</summary>
 public sealed record ManagedParameter(int ParameterIndex, bool IsThis, TypeInfo ParameterType, IrValue Value);
 
-/// <summary>Describes a segregated linear-memory stack local slot lifted into a typed managed local variable.</summary>
-public sealed record ManagedLocalSlot(int SlotIndex, int FrameOffset, int ByteSize, TypeInfo SlotType, bool AddressTaken);
+/// <summary>Describes a segregated stack local. ByteSize is zero when an open generic type determines its size at runtime.</summary>
+public sealed record ManagedLocalSlot(int SlotIndex, int FrameOffset, int ByteSize, TypeInfo SlotType, bool AddressTaken, int FrameId = 0);
 
 /// <summary>Holds a recovered SSA method body together with its managed signature, local slots and inferred value types.</summary>
 public sealed record RecoveredMethodBody(

@@ -360,14 +360,6 @@ public sealed partial class CilMethodEmitter
             }
             else if (
                 leftType.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress
-                && rightType.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress
-            )
-            {
-                _ = PushValue(left);
-                _ = PushValue(right);
-            }
-            else if (
-                leftType.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress
                 || rightType.Kind is ManagedValueKind.ByRef or ManagedValueKind.StackSlotAddress
             )
             {

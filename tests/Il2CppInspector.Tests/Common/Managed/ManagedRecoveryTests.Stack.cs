@@ -1,5 +1,8 @@
+using System.Collections.Immutable;
 using Il2CppInspector.Managed.Analysis;
 using Il2CppInspector.Managed.Analysis.ControlFlow;
+using Il2CppInspector.Managed.Analysis.Ssa;
+using Il2CppInspector.Managed.Frontends;
 using Il2CppInspector.Managed.Intermediate;
 using Il2CppInspector.Managed.Recovery;
 using Il2CppInspector.Managed.Recovery.Passes;
@@ -9,6 +12,492 @@ namespace Il2CppInspector.Tests.Common.Managed;
 
 internal static partial class ManagedRecoveryTests
 {
+    internal static RecoveryResult RecoverPreparedClassPointer(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var arguments = native.Blocks[0].Parameters;
+        var next = native.ValueCount;
+        var usage = new IrValue(next++, IrType.Int32);
+        var klass = new IrValue(next++, IrType.Int32);
+        var result = new IrValue(next++, IrType.Int32);
+        var body = native with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    arguments,
+                    [
+                        new IrConstant(1, usage, UsageTypeWidget),
+                        new IrLoad(2, new(0, 0, 2, 4, false), usage, klass),
+                        new IrDirectCall(
+                            3,
+                            fixture.Frontend.Translate(44).Body.Function,
+                            new([IrType.Int32, IrType.Int32], [IrType.Int32]),
+                            [klass, arguments[0]],
+                            [result],
+                            false
+                        ),
+                    ],
+                    new IrReturn(4, [result])
+                ),
+            ],
+        };
+        var types = ManagedTypePropagation.Analyze(
+            body,
+            method,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            fixture.Frontend.BindMethodSignature(method)
+        );
+        ImmutableArray<ManagedLocalSlot> slots = [];
+        var prepared = new NativeControlFlowInliner().Rewrite(
+            body,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            types,
+            ref slots,
+            callerMethod: method
+        );
+        Check(
+            prepared.Blocks.SelectMany(b => b.Instructions).OfType<IrStaticFieldLoad>().Any(f => f.FieldChain is [{ Name: "SharedTotal" }]),
+            "Native preparation retains the exact class-pointer fact before restoring its static field read"
+        );
+        return fixture.Recovery.RecoverTranslatedBody(method, prepared);
+    }
+
+    internal static RecoveryResult RecoverFlagCheckingMutation(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var arguments = native.Blocks[0].Parameters;
+        var next = native.ValueCount;
+        IrValue Value() => new(next++, IrType.Int32);
+        var sp = Value();
+        var size = Value();
+        var frame = Value();
+        var result = Value();
+        var global = fixture.Frontend.StackPointerGlobalIndex.Value;
+        var body = native with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    arguments,
+                    [
+                        new IrGlobalRead(1, global, sp),
+                        new IrConstant(2, size, 16),
+                        new IrNumeric(3, IrNumericOperation.Subtract, [sp, size], frame),
+                        new IrGlobalWrite(4, global, frame),
+                        new IrStore(5, new(0, 0, 2, 4, false), frame, arguments[0]),
+                        new IrDirectCall(6, fixture.Frontend.Translate(5).Body.Function, new([IrType.Int32], []), [frame], [], false),
+                        new IrLoad(7, new(0, 0, 2, 4, false), frame, result),
+                        new IrGlobalWrite(8, global, sp),
+                    ],
+                    new IrReturn(9, [result])
+                ),
+            ],
+        };
+        return fixture.Recovery.RecoverTranslatedBody(method, body);
+    }
+
+    internal static RecoveryResult RecoverRepeatedNativeFrames(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var arguments = native.Blocks[0].Parameters;
+        var next = native.ValueCount;
+        var total = new IrValue(next++, IrType.Int32);
+        var instructions = ImmutableArray.CreateBuilder<IrInstruction>();
+        instructions.Add(new IrConstant(1, total, 0));
+        for (var i = 0; i < 160; i++)
+        {
+            var value = new IrValue(next++, IrType.Int32);
+            var sum = new IrValue(next++, IrType.Int32);
+            instructions.Add(
+                new IrDirectCall((ulong)(i + 2), native.Function with { ManagedMethods = [] }, native.Signature, arguments, [value], false)
+            );
+            instructions.Add(new IrNumeric((ulong)(i + 2), IrNumericOperation.Add, [total, value], sum));
+            total = sum;
+        }
+        var body = native with { ValueCount = next, Blocks = [new(0, arguments, instructions.ToImmutable(), new IrReturn(200, [total]))] };
+        return fixture.Recovery.RecoverTranslatedBody(method, body);
+    }
+
+    internal static RecoveryResult RecoverNestedNativeFrame(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var arguments = native.Blocks[0].Parameters;
+        var next = native.ValueCount;
+        IrValue Value() => new(next++, IrType.Int32);
+        var sp = Value();
+        var size = Value();
+        var frame = Value();
+        var called = Value();
+        var saved = Value();
+        var result = Value();
+        var caller = native with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    arguments,
+                    [
+                        new IrGlobalRead(1, fixture.Frontend.StackPointerGlobalIndex.Value, sp),
+                        new IrConstant(2, size, 16),
+                        new IrNumeric(3, IrNumericOperation.Subtract, [sp, size], frame),
+                        new IrGlobalWrite(4, fixture.Frontend.StackPointerGlobalIndex.Value, frame),
+                        new IrStore(5, new(0, 0, 2, 4, false), frame, arguments[0]),
+                        new IrDirectCall(6, native.Function with { ManagedMethods = [] }, native.Signature, arguments, [called], false),
+                        new IrLoad(7, new(0, 0, 2, 4, false), frame, saved),
+                        new IrNumeric(8, IrNumericOperation.Add, [saved, called], result),
+                        new IrGlobalWrite(9, fixture.Frontend.StackPointerGlobalIndex.Value, sp),
+                    ],
+                    new IrReturn(10, [result])
+                ),
+            ],
+        };
+        var types = ManagedTypePropagation.Analyze(
+            caller,
+            method,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            fixture.Frontend.BindMethodSignature(method)
+        );
+        ImmutableArray<ManagedLocalSlot> slots = [];
+        var inlined = new NativeControlFlowInliner().Rewrite(caller, fixture.Frontend, fixture.Recovery.Layout, types, ref slots);
+        Check(
+            !ReferenceEquals(inlined, caller) && !slots.IsEmpty && inlined.Blocks.SelectMany(b => b.Instructions).OfType<IrGlobalRead>().Count() == 1,
+            "Native frame isolation can expand a callee while the caller still owns an unsegregated shadow frame"
+        );
+        return fixture.Recovery.RecoverTranslatedBody(method, caller);
+    }
+
+    internal static RecoveryResult RecoverStackMemmove(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var entry = native.Blocks[0].Parameters;
+        var makePair = native
+            .Blocks.SelectMany(b => b.Instructions)
+            .OfType<IrDirectCall>()
+            .Single(c => c.Target.ManagedMethods.Contains(fixture.Methods["Widget.MakePair"]));
+        var next = native.ValueCount;
+        IrValue Value() => new(next++, IrType.Int32);
+        var sp = Value();
+        var size = Value();
+        var frame = Value();
+        var width = Value();
+        var second = Value();
+        var copy = Value();
+        var x = Value();
+        var y = Value();
+        var result = Value();
+        var body = native with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    entry,
+                    [
+                        new IrGlobalRead(1, fixture.Frontend.StackPointerGlobalIndex.Value, sp),
+                        new IrConstant(2, size, 16),
+                        new IrNumeric(3, IrNumericOperation.Subtract, [sp, size], frame),
+                        new IrGlobalWrite(4, fixture.Frontend.StackPointerGlobalIndex.Value, frame),
+                        makePair with
+                        {
+                            Arguments = [frame, entry[0], entry[1], entry[2]],
+                        },
+                        new IrConstant(5, width, 8),
+                        new IrNumeric(6, IrNumericOperation.Add, [frame, width], second),
+                        new IrDirectCall(
+                            7,
+                            fixture.Frontend.Translate(8).Body.Function,
+                            new([IrType.Int32, IrType.Int32, IrType.Int32], [IrType.Int32]),
+                            [second, frame, width],
+                            [copy],
+                            false
+                        ),
+                        new IrLoad(8, new(0, 0, 2, 4, false), copy, x),
+                        new IrLoad(9, new(0, 4, 2, 4, false), copy, y),
+                        new IrNumeric(10, IrNumericOperation.Subtract, [x, y], result),
+                        new IrGlobalWrite(11, fixture.Frontend.StackPointerGlobalIndex.Value, sp),
+                    ],
+                    new IrReturn(12, [result])
+                ),
+            ],
+        };
+        return fixture.Recovery.RecoverTranslatedBody(method, body);
+    }
+
+    internal static RecoveryResult RecoverReturnBufferFixture(RecoveryFixture fixture, bool observePrevious)
+    {
+        var caller = fixture.Methods["Widget.SumPairViaStack"];
+        var native = MethodAnalysis.Simplify(fixture.Frontend.Translate(caller).Body).Body;
+        var callee = fixture.Methods["Widget.MakePair"];
+        var target = fixture.Frontend.Translate(callee).Body.Function;
+        var abi = fixture.Frontend.BindMethodSignature(callee);
+        var entry = native.Blocks[0].Parameters;
+        var next = native.ValueCount;
+        IrValue Value() => new(next++, IrType.Int32);
+        var sp = Value();
+        var size = Value();
+        var frame = Value();
+        var zero = Value();
+        var previous = Value();
+        var readPrevious = Value();
+        var result = Value();
+        var sum = Value();
+        var global = fixture.Frontend.StackPointerGlobalIndex.Value;
+        return fixture.Recovery.RecoverTranslatedBody(
+            caller,
+            native with
+            {
+                ValueCount = next,
+                Blocks =
+                [
+                    new(
+                        0,
+                        entry,
+                        [
+                            new IrGlobalRead(1, global, sp),
+                            new IrConstant(2, size, 16),
+                            new IrNumeric(3, IrNumericOperation.Subtract, [sp, size], frame),
+                            new IrGlobalWrite(4, global, frame),
+                            new IrConstant(5, zero, 0),
+                            observePrevious ? new IrConstant(6, previous, 31) : new IrStringLiteral(6, "temporary argument", previous),
+                            new IrStore(7, new(0, 0, 2, 4, false), frame, previous),
+                            .. observePrevious ? new IrInstruction[] { new IrLoad(8, new(0, 0, 2, 4, false), frame, readPrevious) } : [],
+                            new IrDirectCall(
+                                9,
+                                target,
+                                new([.. abi.Parameters.Select(p => p.NativeType)], []),
+                                [frame, entry[0], entry[1], zero],
+                                [],
+                                false
+                            ),
+                            new IrLoad(10, new(0, 0, 2, 4, false), frame, result),
+                            .. observePrevious ? new IrInstruction[] { new IrNumeric(11, IrNumericOperation.Add, [result, readPrevious], sum) } : [],
+                            new IrGlobalWrite(12, global, sp),
+                        ],
+                        new IrReturn(13, [observePrevious ? sum : result])
+                    ),
+                ],
+            }
+        );
+    }
+
+    private static void VerifyReturnBufferLiveness(RecoveryFixture fixture)
+    {
+        var reused = RecoverReturnBufferFixture(fixture, false);
+        Check(
+            reused.Status == RecoveryStatus.Complete
+                && !AllInstructions(reused).OfType<IrStringLiteral>().Any()
+                && AllInstructions(reused).OfType<IrManagedCall>().Single().Method == fixture.Methods["Widget.MakePair"],
+            "A return buffer overwrites an unobserved temporary argument without assigning that argument to returned struct fields"
+        );
+        Check(
+            RecoverReturnBufferFixture(fixture, true).Status == RecoveryStatus.Complete,
+            "A pre-call read preserves the previous frame contents across return-buffer reuse"
+        );
+
+        using var shared = BuildFixture(runtimeTypeFixture: true, spanFixture: true);
+        var placeholder = shared.LayoutType("Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType");
+        var wrapper = shared.LayoutType("Demo.GenericValue`1").MakeGenericType(placeholder);
+        var method = wrapper.DeclaredMethods.Single(m => m.Name == "Copy");
+        var sp = new IrValue(0, IrType.Int32);
+        var size = new IrValue(1, IrType.Int32);
+        var frame = new IrValue(2, IrType.Int32);
+        var zero = new IrValue(3, IrType.Int32);
+        var initial = new IrValue(4, IrType.Int32);
+        var result = new IrValue(5, IrType.Int32);
+        var global = shared.Frontend.StackPointerGlobalIndex.Value;
+        var body = new IrMethodBody(
+            new(0, 0x1000, null, null, []),
+            new([], [IrType.Int32]),
+            [],
+            [
+                new(
+                    0,
+                    [],
+                    [
+                        new IrGlobalRead(1, global, sp),
+                        new IrConstant(2, size, 16),
+                        new IrNumeric(3, IrNumericOperation.Subtract, [sp, size], frame),
+                        new IrGlobalWrite(4, global, frame),
+                        new IrConstant(5, zero, 0),
+                        new IrNullConstant(6, placeholder, initial),
+                        new IrStore(7, new(0, 0, 2, 4, false), frame, initial),
+                        new IrDirectCall(
+                            8,
+                            new(0, 0x1000, null, null, [method]),
+                            new([IrType.Int32, IrType.Int32, IrType.Int32, IrType.Int32], []),
+                            [frame, zero, frame, zero],
+                            [],
+                            false
+                        ),
+                        new IrLoad(9, new(0, 0, 2, 4, false), frame, result),
+                        new IrGlobalWrite(10, global, sp),
+                    ],
+                    new IrReturn(11, [result])
+                ),
+            ],
+            6
+        );
+        var types = new ManagedValueType[body.ValueCount];
+        types[initial.Id] = ManagedValueType.Null(placeholder);
+        var (rewritten, slots) = StackFrameSegregator.Segregate(body, shared.Frontend, shared.Recovery.Layout, [.. types]);
+        IrVerifier.Verify(rewritten, IrVerificationMode.Ssa);
+        Check(
+            slots.Length == 1 && rewritten.Blocks.SelectMany(b => b.Instructions).OfType<IrStore>().Any(s => s.Address == 7),
+            "A trailing return buffer cannot kill the initial value also read through an aliased this parameter"
+        );
+    }
+
+    private static void VerifyArrayMemoryProjections(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var template = MethodAnalysis.Simplify(fixture.Frontend.Translate(method).Body).Body;
+        var int32 = fixture.LayoutType("System.Int32");
+        var pair = fixture.LayoutType("Demo.InnerPair");
+        var array = new IrValue(0, IrType.Int32);
+        var index = new IrValue(1, IrType.Int32);
+        var size = new IrValue(2, IrType.Int32);
+        var scaled = new IrValue(3, IrType.Int32);
+        var address = new IrValue(4, IrType.Int32);
+        var result = new IrValue(5, IrType.Int32);
+        var parameters = ImmutableArray.Create(
+            new ManagedParameter(0, false, pair.MakeArrayType(1), array),
+            new ManagedParameter(1, false, int32, index)
+        );
+        IrMethodBody Recover(uint offset, int width)
+        {
+            var body = template with
+            {
+                Signature = new([IrType.Int32, IrType.Int32], [IrType.Int32]),
+                Locals = [],
+                ValueCount = 6,
+                Blocks =
+                [
+                    new(
+                        0,
+                        [array, index],
+                        [
+                            new IrConstant(1, size, 8),
+                            new IrNumeric(2, IrNumericOperation.Multiply, [index, size], scaled),
+                            new IrNumeric(3, IrNumericOperation.Add, [array, scaled], address),
+                            new IrLoad(4, new(0, (uint)fixture.Recovery.Layout.ArrayHeaderSize + offset, 0, width, false), address, result),
+                        ],
+                        new IrReturn(5, [result])
+                    ),
+                ],
+            };
+            for (var round = 0; round < 3; round++)
+            {
+                var types = ManagedTypePropagation.Analyze(body, method, fixture.Frontend, fixture.Recovery.Layout, managedParameters: parameters);
+                (body, _) = MemoryAndCallRecoverer.Recover(body, fixture.Frontend, fixture.Recovery.Layout, types);
+                body = RecoveryFinalizer.SimplifyGraph(body);
+            }
+            IrVerifier.Verify(body, IrVerificationMode.Ssa);
+            return body;
+        }
+        var narrowed = Recover(5, 1).Blocks.SelectMany(b => b.Instructions).ToArray();
+        Check(
+            narrowed.OfType<IrArrayElementAddress>().Any(a => a.Index == index)
+                && narrowed.OfType<IrFieldLoad>().Any(l => l.FieldChain[^1].Name == "Y")
+                && !narrowed.OfType<IrLoad>().Any()
+                && Recover(7, 2).Blocks.SelectMany(b => b.Instructions).OfType<IrLoad>().Any(),
+            "Struct-array byte projections retain the selected element and reject intervals crossing its boundary"
+        );
+
+        var padded = fixture.LayoutType("Demo.PaddedRecord");
+        var receiver = new IrValue(0, IrType.Int32);
+        var zero = new IrValue(1, IrType.Int32);
+        var observed = new IrValue(2, IrType.Int32);
+        bool Removed(uint offset, bool observe)
+        {
+            var instructions = new List<IrInstruction> { new IrConstant(1, zero, 0), new IrStore(2, new(0, offset, 0, 4, false), receiver, zero) };
+            if (observe)
+                instructions.Add(new IrLoad(3, new(0, 4, 2, 4, false), receiver, observed));
+            instructions.Add(new IrStore(4, new(0, 4, 2, 4, false), receiver, zero));
+            var body = template with
+            {
+                Signature = new([IrType.Int32], [IrType.Int32]),
+                Locals = [],
+                ValueCount = 3,
+                Blocks = [new(0, [receiver], [.. instructions], new IrReturn(5, [observe ? observed : zero]))],
+            };
+            var types = ManagedTypePropagation.Analyze(
+                body,
+                method,
+                fixture.Frontend,
+                fixture.Recovery.Layout,
+                managedParameters: [new(0, false, padded.MakeByRefType(), receiver)]
+            );
+            var (recovered, _) = MemoryAndCallRecoverer.Recover(body, fixture.Frontend, fixture.Recovery.Layout, types);
+            return !recovered.Blocks.SelectMany(b => b.Instructions).Any(i => i.Address == 2);
+        }
+        Check(
+            Removed(1, false) && !Removed(0, false) && !Removed(1, true),
+            "A partial store vanishes only when all non-padding bytes are overwritten before an observable read"
+        );
+    }
+
+    private static void VerifyDiscardedAggregateReads(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.SumPairViaStack"];
+        var original = fixture.Frontend.Translate(method).Body;
+        var source = new IrValue(0, IrType.Int32);
+        var unused = new IrValue(1, IrType.Int64);
+        var result = new IrValue(2, IrType.Int32);
+        var record = fixture.LayoutType("Demo.OuterBox");
+        bool Removed(TypeInfo sourceType, uint offset, uint memory = 0)
+        {
+            var body = original with
+            {
+                Signature = new([IrType.Int32], [IrType.Int32]),
+                Locals = [],
+                ValueCount = 3,
+                Blocks =
+                [
+                    new(
+                        0,
+                        [source],
+                        [new IrLoad(1, new(memory, offset, 0, 8, false), source, unused), new IrConstant(2, result, 7)],
+                        new IrReturn(3, [result])
+                    ),
+                ],
+            };
+            var rewritten = RecoveryFinalizer.SweepDeadRuntimePointerLoads(
+                body,
+                method,
+                fixture.Frontend,
+                fixture.Recovery.Layout,
+                null,
+                out _,
+                [new(0, false, sourceType, source)]
+            );
+            IrVerifier.Verify(rewritten, IrVerificationMode.Ssa);
+            return !rewritten.Blocks.SelectMany(b => b.Instructions).OfType<IrLoad>().Any();
+        }
+        Check(
+            Removed(record, 4)
+                && !Removed(record.MakeByRefType(), 4)
+                && !Removed(record, (uint)fixture.Recovery.Layout.GetValueStorageSize(record) - 4)
+                && !Removed(record, 4, 1),
+            "Unused wide reads inside a by-value struct can disappear, while nullable byrefs, out-of-range bytes and other memories retain their traps"
+        );
+    }
+
     private static void VerifyArrayDimensions(RecoveryFixture fixture)
     {
         var method = fixture.Methods["Widget.SumPairViaStack"];
@@ -151,6 +640,47 @@ internal static partial class ManagedRecoveryTests
         );
     }
 
+    private static void VerifySplitConstantStoreBounds(RecoveryFixture fixture)
+    {
+        var method = fixture.Methods["Widget.StandaloneClassInit"];
+        var target = fixture.Frontend.Translate(method).Body.Function;
+        var pointer = new IrValue(0, IrType.Int32);
+        var bits = new IrValue(1, IrType.Int32);
+        var owner = fixture.LayoutType("Demo.Widget");
+        var label = owner.DeclaredFields.Single(f => f.Name == "Label");
+        foreach (
+            var (type, offset, value) in new[]
+            {
+                (owner, (uint)label.Offset - 1, 0UL),
+                (fixture.LayoutType("Demo.PaddedRecord"), 1U, 1UL),
+                (fixture.LayoutType("Demo.PaddedRecord"), 7U, 0UL),
+            }
+        )
+        {
+            var body = new IrMethodBody(
+                target,
+                new([IrType.Int32], []),
+                [],
+                [
+                    new(
+                        0,
+                        [pointer],
+                        [new IrConstant(1, bits, value), new IrStore(2, new(0, offset, 0, 4, false), pointer, bits)],
+                        new IrReturn(3, [])
+                    ),
+                ],
+                2
+            );
+            var parameters = ImmutableArray.Create(new ManagedParameter(0, false, type.IsValueType ? type.MakeByRefType() : type, pointer));
+            var types = ManagedTypePropagation.Analyze(body, method, fixture.Frontend, fixture.Recovery.Layout, managedParameters: parameters);
+            var (recovered, changed) = MemoryAndCallRecoverer.Recover(body, fixture.Frontend, fixture.Recovery.Layout, types);
+            Check(
+                !changed && recovered.Blocks[0].Instructions.OfType<IrStore>().Any(),
+                $"Constant store splitting rejects reference fragments, nonzero padding or out-of-range bytes ({type.Name}, offset {offset})"
+            );
+        }
+    }
+
     private static void VerifyAggregateCopies(RecoveryFixture fixture)
     {
         var method = fixture.Methods["Widget.SumPairViaStack"];
@@ -228,14 +758,73 @@ internal static partial class ManagedRecoveryTests
         );
         var multiRecovered = AggregateCopyRecoverer.Rewrite(multiCopied, fixture.Recovery.Layout, multiTypes);
         IrVerifier.Verify(multiRecovered, IrVerificationMode.Ssa);
+        var partialCopy = AggregateCopyRecoverer.Rewrite(incomplete, fixture.Recovery.Layout, types);
         Check(
             recovered.Blocks[0].Instructions.OfType<IrIndirectStore>().Single().ValueType == pairType
                 && !recovered.Blocks[0].Instructions.Any(static i => i is IrLoad or IrStore)
                 && multiRecovered.Blocks[0].Instructions.OfType<IrIndirectLoad>().Count() == 1
                 && multiRecovered.Blocks[0].Instructions.OfType<IrIndirectStore>().Count() == 2
                 && !multiRecovered.Blocks[0].Instructions.Any(static i => i is IrLoad or IrStore)
-                && ReferenceEquals(incomplete, AggregateCopyRecoverer.Rewrite(incomplete, fixture.Recovery.Layout, types)),
-            "Complete single- and multi-destination struct copies become typed transfers; partial copies retain their original width"
+                && partialCopy.Blocks[0].Instructions.OfType<IrFieldStore>().Single().FieldChain[^1].Name == "X",
+            "Complete single- and multi-destination struct copies become typed transfers; a partial copy writes only the covered field"
+        );
+
+        var snapshotBits = new IrValue(multiCopied.ValueCount, IrType.Int64);
+        var snapshotCopy = multiCopied with
+        {
+            ValueCount = snapshotBits.Id + 1,
+            Blocks =
+            [
+                new(
+                    0,
+                    body.Blocks[0].Parameters,
+                    [
+                        new IrSlotAddress(1, 0, pairType, source),
+                        new IrSlotAddress(2, 1, pairType, destination),
+                        new IrSlotAddress(3, 2, pairType, fanOut),
+                        new IrInitValue(4, source, pairType),
+                        new IrLoad(5, new(0, 0, 2, 8, false), source, snapshotBits),
+                        new IrInitValue(6, source, pairType),
+                    ],
+                    new IrConditionalBranch(7, body.Blocks[0].Parameters[0], new(1, []), new(2, []))
+                ),
+                new(1, [], [new IrStore(8, new(0, 0, 2, 8, false), destination, snapshotBits)], new IrBranch(9, new(3, []))),
+                new(2, [], [new IrStore(8, new(0, 0, 2, 8, false), destination, snapshotBits)], new IrBranch(11, new(3, []))),
+                new(3, [], [], new IrReturn(12, [body.Blocks[0].Parameters[0]])),
+            ],
+        };
+        var snapshotTypes = ManagedTypePropagation.Analyze(
+            snapshotCopy,
+            method,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            fixture.Frontend.BindMethodSignature(method)
+        );
+        var sharedSnapshot = AggregateCopyRecoverer.Rewrite(snapshotCopy, fixture.Recovery.Layout, snapshotTypes);
+        IrVerifier.Verify(sharedSnapshot, IrVerificationMode.Ssa);
+        var read = sharedSnapshot.Blocks[0].Instructions.OfType<IrIndirectLoad>().Single();
+        Check(
+            sharedSnapshot.Blocks[0].Instructions.IndexOf(read)
+                < sharedSnapshot.Blocks[0].Instructions.IndexOf(sharedSnapshot.Blocks[0].Instructions.OfType<IrInitValue>().Last())
+                && sharedSnapshot.Blocks.SelectMany(b => b.Instructions).OfType<IrIndirectStore>().Count(s => s.Value == read.Result) == 2,
+            "Conditional aggregate destinations share one typed snapshot taken before an aliasing source write"
+        );
+        var scalarUse = new IrValue(snapshotCopy.ValueCount, IrType.Int32);
+        var mixedSnapshot = snapshotCopy with
+        {
+            ValueCount = scalarUse.Id + 1,
+            Blocks = snapshotCopy.Blocks.SetItem(
+                3,
+                snapshotCopy.Blocks[3] with
+                {
+                    Instructions = [new IrNumeric(12, IrNumericOperation.Wrap, [snapshotBits], scalarUse)],
+                    Terminator = new IrReturn(13, [scalarUse]),
+                }
+            ),
+        };
+        Check(
+            ReferenceEquals(mixedSnapshot, AggregateCopyRecoverer.Rewrite(mixedSnapshot, fixture.Recovery.Layout, snapshotTypes)),
+            "An aggregate snapshot with an integer consumer remains available to scalar recovery"
         );
 
         var ownerMethod = fixture.Methods["Widget.MutateFieldsAndBarriers"];
@@ -476,6 +1065,108 @@ internal static partial class ManagedRecoveryTests
             "Distinct typed lifetimes at the same frame address become independent CLR locals across blocks"
         );
 
+        var oldLifetime = recovered.Body.LocalSlots.Single(s => s.SlotType == doubleType);
+        var currentLifetime = recovered.Body.LocalSlots.Single(s => s.SlotType == pairType);
+        var int32 = fixture.LayoutType("System.Int32");
+        ImmutableArray<ManagedLocalSlot> cells =
+        [
+            oldLifetime with
+            {
+                SlotIndex = 0,
+            },
+            currentLifetime with
+            {
+                SlotIndex = 1,
+                SlotType = int32,
+                ByteSize = 4,
+            },
+            currentLifetime with
+            {
+                SlotIndex = 2,
+                SlotType = int32,
+                ByteSize = 4,
+                FrameOffset = 4,
+            },
+        ];
+        var cell = new IrValue(next++, IrType.Int32);
+        var loadedCell = new IrValue(next++, IrType.Int32);
+        var lateStore = body with
+        {
+            ValueCount = next,
+            Blocks =
+            [
+                new(
+                    0,
+                    parameters,
+                    [
+                        new IrSlotAddress(1, 1, int32, cell),
+                        new IrStore(2, new(0, 4, 2, 4, false), cell, parameters[0]),
+                        new IrSlotLoad(3, 2, int32, loadedCell),
+                    ],
+                    new IrReturn(4, [loadedCell])
+                ),
+            ],
+        };
+        var rebased = StackFrameSegregator.RebaseSlotAccesses(lateStore, cells, fixture.Recovery.Layout);
+        var pendingCall = lateStore with
+        {
+            Blocks =
+            [
+                lateStore.Blocks[0] with
+                {
+                    Instructions = lateStore
+                        .Blocks[0]
+                        .Instructions.SetItem(1, new IrDirectCall(2, new(0, 0x1000, null, null, []), new([IrType.Int32], []), [cell], [], false)),
+                },
+            ],
+        };
+        Check(
+            ReferenceEquals(StackFrameSegregator.PromoteScalarSlots(pendingCall, cells), pendingCall),
+            "An unexpanded native helper keeps adjacent scalar cells live through their shared frame identity"
+        );
+        foreach (var beforeCall in new[] { true, false })
+        {
+            var nativeCall = pendingCall.Blocks[0].Instructions[1];
+            var safeLoads = pendingCall with
+            {
+                Blocks =
+                [
+                    pendingCall.Blocks[0] with
+                    {
+                        Instructions =
+                        [
+                            pendingCall.Blocks[0].Instructions[0],
+                            .. beforeCall ? [] : new IrInstruction[] { nativeCall },
+                            new IrSlotStore(2, 2, int32, parameters[0]),
+                            pendingCall.Blocks[0].Instructions[2],
+                            .. beforeCall ? new IrInstruction[] { nativeCall } : [],
+                        ],
+                    },
+                ],
+            };
+            var promotedLoads = StackFrameSegregator.PromoteScalarSlots(safeLoads, cells);
+            IrVerifier.Verify(promotedLoads, IrVerificationMode.Ssa);
+            Check(
+                !promotedLoads.Blocks.SelectMany(b => b.Instructions).OfType<IrSlotLoad>().Any()
+                    && promotedLoads.Blocks.Single().Terminator is IrReturn { Values: [var returned] }
+                    && returned == parameters[0],
+                "Scalar promotion preserves values captured before a native call or explicitly rewritten after it"
+            );
+        }
+        var cellTypes = ManagedTypePropagation.Analyze(
+            rebased,
+            method,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            fixture.Frontend.BindMethodSignature(method)
+        );
+        var (typedCells, _) = MemoryAndCallRecoverer.Recover(rebased, fixture.Frontend, fixture.Recovery.Layout, cellTypes, method);
+        IrVerifier.Verify(typedCells, IrVerificationMode.Ssa);
+        Check(
+            typedCells.Blocks[0].Instructions.OfType<IrSlotStore>().Single().SlotIndex == 2,
+            "A late-inlined adjacent-cell write follows its own lifetime despite another local occupying the same physical bytes"
+        );
+
         var joined = rewritten with
         {
             Blocks = rewritten.Blocks.SetItem(
@@ -654,6 +1345,87 @@ internal static partial class ManagedRecoveryTests
                 && fieldCopy.Blocks[1].Instructions.OfType<IrFieldStore>().Single().FieldChain[^1].Name == "Flag"
                 && ReferenceEquals(cutField.Original, cutField.Rewritten),
             "Struct-array copies snapshot fields before branching, write only on the original path and reject a truncated field"
+        );
+
+        var sourceSlot = Val();
+        var destinationSlot = Val();
+        (IrMethodBody Original, IrMethodBody Rewritten) CopyPaddedScalar(TypeInfo recordType, uint offset)
+        {
+            var original = baseBody with
+            {
+                ValueCount = next,
+                Blocks =
+                [
+                    new(
+                        0,
+                        entry,
+                        [
+                            new IrSlotAddress(1, 0, recordType, sourceSlot),
+                            new IrSlotAddress(2, 1, recordType, destinationSlot),
+                            new IrLoad(3, new(0, offset, 0, 4, false), sourceSlot, snapshot),
+                            new IrFieldStore(4, sourceSlot, [recordType.DeclaredFields.Single(f => f.Name == "Flag")], entry[0]),
+                            new IrStore(5, new(0, offset, 0, 4, false), destinationSlot, snapshot),
+                        ],
+                        new IrReturn(6, [entry[0]])
+                    ),
+                ],
+            };
+            var layout = fixture.Recovery.Layout;
+            var types = ManagedTypePropagation.Analyze(original, method, fixture.Frontend, layout, fixture.Frontend.BindMethodSignature(method));
+            return (original, AggregateCopyRecoverer.Rewrite(original, layout, types));
+        }
+        var copyPending = CopyPaddedScalar(paddedType, 0).Original;
+        var copyTypes = ManagedTypePropagation.Analyze(
+            copyPending,
+            method,
+            fixture.Frontend,
+            fixture.Recovery.Layout,
+            fixture.Frontend.BindMethodSignature(method)
+        );
+        var pendingStore = copyPending.Blocks[0].Instructions.OfType<IrStore>().Single();
+        var generated = ImmutableArray.CreateBuilder<IrInstruction>();
+        var nextProjection = copyPending.ValueCount;
+        Check(
+            !MemoryAndCallRecoverer.TryRecoverPackedScalarAccess(
+                pendingStore,
+                pendingStore.Access,
+                pendingStore.Pointer,
+                pendingStore.Value,
+                new DefUseIndex(copyPending),
+                fixture.Recovery.Layout,
+                copyTypes,
+                ref nextProjection,
+                generated
+            ),
+            "A padding-bearing store keeps its raw load source intact for typed aggregate-copy recovery"
+        );
+        var scalarStore = pendingStore with { Value = entry[0] };
+        Check(
+            MemoryAndCallRecoverer.TryRecoverPackedScalarAccess(
+                scalarStore,
+                scalarStore.Access,
+                scalarStore.Pointer,
+                scalarStore.Value,
+                new DefUseIndex(copyPending),
+                fixture.Recovery.Layout,
+                copyTypes,
+                ref nextProjection,
+                generated
+            )
+                && generated.OfType<IrFieldStore>().Single().FieldChain[^1].Name == "Flag",
+            "An independent scalar store writes its complete field while omitting only proven sequential padding"
+        );
+
+        var paddedCopy = CopyPaddedScalar(paddedType, 0).Rewritten.Blocks[0].Instructions;
+        var explicitCopy = CopyPaddedScalar(explicitType, 0);
+        var truncatedCopy = CopyPaddedScalar(paddedType, 3);
+        Check(
+            paddedCopy.OfType<IrFieldLoad>().Single() is { Result: var saved, FieldChain: [{ Name: "Flag" }] }
+                && paddedCopy.OfType<IrFieldStore>().Last().Value == saved
+                && paddedCopy.IndexOf(paddedCopy.OfType<IrFieldLoad>().Single()) < paddedCopy.IndexOf(paddedCopy.OfType<IrFieldStore>().First())
+                && ReferenceEquals(explicitCopy.Original, explicitCopy.Rewritten)
+                && ReferenceEquals(truncatedCopy.Original, truncatedCopy.Rewritten),
+            "A single scalar plus sequential padding copies its original value across a source mutation and rejects explicit or partial fields"
         );
 
         // 3. Conflicting block-parameter join between Value(PackedQuad) and Scalar(Int32) unpacks struct fields on incoming edges.

@@ -45,6 +45,7 @@ internal static partial class ManagedRecoveryTests
     private const uint UsageMethodGenericInt = 0x14028;
     private const uint UsageMethodGenericObj = 0x1402C;
     private const uint UsageTypeInnerPair = 0x14030;
+    private const uint UsageFieldRvaSharedTotal = 0x14034;
 
     private const uint BssInitFlagA = 0x18100;
     private const uint BssUnindexedIntClass = 0x18200;
@@ -52,9 +53,26 @@ internal static partial class ManagedRecoveryTests
     internal static RecoveryFixture BuildFixture(
         bool internalCallFixture = false,
         bool directInternalCall = false,
-        bool noreturnAcceptFieldToken = false
+        bool noreturnAcceptFieldToken = false,
+        bool recoveredInternalCall = false,
+        bool spanFixture = false,
+        bool runtimeTypeFixture = false,
+        bool pinnableSpanFixture = false,
+        bool constrainedGenericFixture = false,
+        bool boolPaddingFixture = false,
+        bool fixedBufferFixture = false,
+        bool memoryMoveFixture = false,
+        bool joinFixture = false,
+        bool spanElementsFixture = false,
+        int classInitPattern = 0,
+        int spanConstructionPattern = 0,
+        bool referencePaddingFixture = false,
+        bool fieldRvaFixture = false,
+        bool nativeCloneFixture = false
     )
     {
+        spanElementsFixture |= spanConstructionPattern != 0;
+        spanFixture |= pinnableSpanFixture || spanElementsFixture;
         // Runtime layout hints for Unity 2021.3 (metadata 29.0) 32-bit:
         // ObjectHeader = 8, ArrayMaxLength = 12, ArrayHeader = 16,
         // StaticFields = 92, CctorFinished = 116, InstanceSize = 128, ElementSize = 140, VTable = 184 (or header-derived).
@@ -81,7 +99,22 @@ internal static partial class ManagedRecoveryTests
         var vtableOff = (uint)merged["vtable"].OffsetBytes;
         var methodRgctxOff = (uint)probe32.GetComplexType("MethodInfo").Flattened["rgctx_data"].OffsetBytes;
 
-        var (metadataStream, methodNamesByIndex, methodCount, typeCount) = CreateMetadataV29(headerDef, internalCallFixture);
+        var (metadataStream, methodNamesByIndex, methodCount, typeCount) = CreateMetadataV29(
+            headerDef,
+            internalCallFixture,
+            recoveredInternalCall,
+            spanFixture,
+            runtimeTypeFixture,
+            pinnableSpanFixture,
+            constrainedGenericFixture,
+            boolPaddingFixture,
+            fixedBufferFixture,
+            joinFixture,
+            spanElementsFixture,
+            spanConstructionPattern,
+            referencePaddingFixture,
+            fieldRvaFixture
+        );
         var metadataBytes = metadataStream.ToArray();
         var wasmBytes = CreateWasmBinaryV29(
             methodCount,
@@ -95,12 +128,26 @@ internal static partial class ManagedRecoveryTests
             methodRgctxOff,
             internalCallFixture,
             directInternalCall,
-            noreturnAcceptFieldToken
+            noreturnAcceptFieldToken,
+            spanFixture,
+            runtimeTypeFixture,
+            pinnableSpanFixture,
+            fixedBufferFixture,
+            memoryMoveFixture,
+            spanElementsFixture,
+            classInitPattern,
+            fieldRvaFixture,
+            nativeCloneFixture
         );
 
         var binaryStream = new MemoryStream(wasmBytes);
         var pkg = Inspector.LoadFromStream(binaryStream, metadataStream, new LoadOptions()).Single();
         var model = new TypeModel(pkg);
+        if (fixedBufferFixture)
+            model.AttributesByDataIndices[0] =
+            [
+                new() { AttributeType = model.TypesByFullName["System.Runtime.CompilerServices.UnsafeValueTypeAttribute"] },
+            ];
         var frontend = new WasmFrontend((WasmReader)pkg.BinaryImage, model);
         var recovery = new MethodRecovery(frontend);
 
@@ -156,7 +203,19 @@ internal static partial class ManagedRecoveryTests
 
     private static (MemoryStream Stream, Dictionary<int, string> MethodKeys, int MethodCount, int TypeCount) CreateMetadataV29(
         CppComplexType headerLayout,
-        bool internalCallFixture
+        bool internalCallFixture,
+        bool recoveredInternalCall,
+        bool spanFixture,
+        bool runtimeTypeFixture,
+        bool pinnableSpanFixture,
+        bool constrainedGenericFixture,
+        bool boolPaddingFixture,
+        bool fixedBufferFixture,
+        bool joinFixture,
+        bool spanElementsFixture,
+        int spanConstructionPattern,
+        bool referencePaddingFixture,
+        bool fieldRvaFixture
     )
     {
         var stringPool = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -202,22 +261,70 @@ internal static partial class ManagedRecoveryTests
         var typeSpecs = new List<TypeDefSpec>
         {
             new("", "<Module>", 0, -1, TypeAttributes.NotPublic, false, false, -1, [], [], []),
-            new("System", "Object", 1, -1, TypeAttributes.Public, false, false, -1, [], [], []),
+            new(
+                "System",
+                "Object",
+                1,
+                -1,
+                TypeAttributes.Public,
+                false,
+                false,
+                -1,
+                [],
+                [],
+                runtimeTypeFixture ? [new("Object.GetType", "GetType", 11, [], PublicInstanceMethod)] : []
+            ),
             new("System", "ValueType", 2, 1, TypeAttributes.Public | TypeAttributes.Abstract, false, false, -1, [], [], []),
             new("System", "Enum", 3, 2, TypeAttributes.Public | TypeAttributes.Abstract, false, false, -1, [], [], []),
             new("System", "Void", 0, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
             new("System", "Boolean", 4, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
-            new("System", "Int32", 5, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
+            new(
+                "System",
+                "Int32",
+                5,
+                2,
+                TypeAttributes.Public | TypeAttributes.Sealed,
+                true,
+                false,
+                -1,
+                [],
+                runtimeTypeFixture ? [new("m_value", 31)] : [],
+                []
+            ),
             new("System", "Int64", 6, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
             new("System", "Single", 7, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
             new("System", "Double", 8, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
-            new("System", "String", 9, 1, TypeAttributes.Public | TypeAttributes.Sealed, false, false, -1, [], [], []),
+            new(
+                "System",
+                "String",
+                9,
+                1,
+                TypeAttributes.Public | TypeAttributes.Sealed,
+                false,
+                false,
+                -1,
+                [],
+                runtimeTypeFixture ? [new("_stringLength", 31), new("_firstChar", spanFixture ? 52 : 44)] : [],
+                []
+            ),
             new("System", "Array", 10, 1, TypeAttributes.Public | TypeAttributes.Abstract, false, false, -1, [], [], []),
             new("System", "Type", 11, 1, TypeAttributes.Public | TypeAttributes.Abstract, false, false, -1, [], [], []),
             new("System", "IntPtr", 12, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
             new("System", "RuntimeTypeHandle", 13, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [new("value", 35)], []),
             new("System", "RuntimeMethodHandle", 14, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [new("value", 35)], []),
-            new("System", "RuntimeFieldHandle", 15, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [new("value", 35)], []),
+            new(
+                "System",
+                "RuntimeFieldHandle",
+                15,
+                2,
+                TypeAttributes.Public | TypeAttributes.Sealed,
+                true,
+                false,
+                -1,
+                [],
+                [new("value", joinFixture ? 43 : 35)],
+                []
+            ),
             new(
                 "System",
                 "Delegate",
@@ -245,7 +352,19 @@ internal static partial class ManagedRecoveryTests
                 [],
                 [new("Exception..ctor", ".ctor", 0, [("message", 9)], PublicCtor)]
             ),
-            new("Demo", "InnerPair", 19, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [new("X", 31), new("Y", 31)], []),
+            new(
+                "Demo",
+                "InnerPair",
+                19,
+                2,
+                TypeAttributes.Public | TypeAttributes.Sealed | (fixedBufferFixture ? TypeAttributes.SequentialLayout : 0),
+                true,
+                false,
+                -1,
+                [],
+                fixedBufferFixture ? [new("X", 31)] : [new("X", joinFixture ? 7 : 31), new("Y", 31)],
+                []
+            ),
             new("Demo", "OuterBox", 20, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [new("Pair", 33), new("Tag", 31)], []),
             new(
                 "Demo",
@@ -302,12 +421,20 @@ internal static partial class ManagedRecoveryTests
                 false,
                 -1,
                 [21],
-                [new("Count", 31), new("Label", 32), new("Coords", 33), new("SharedTotal", 30), new("SharedTag", 34), new("ThreadTotal", 30)],
+                [
+                    new("Count", 31),
+                    new("Label", 32),
+                    new("Coords", 33),
+                    new("SharedTotal", 30),
+                    new("SharedTag", 34),
+                    new("ThreadTotal", 30),
+                    .. spanFixture && !runtimeTypeFixture ? new FieldSpec[] { new("Span", 52) } : [],
+                ],
                 [
                     new("Widget..ctor", ".ctor", 0, [("count", 5)], PublicCtor),
                     new("Widget.Eval", "Eval", 5, [("x", 5)], PublicVirtualOverride, Slot: 0),
                     new("Widget.Compute", "Compute", 5, [("x", 5)], PublicVirtualNewSlot, Slot: 1),
-                    new("Widget.AcceptFieldToken", "AcceptFieldToken", 0, [("handle", 15)], PublicStaticMethod),
+                    new("Widget.AcceptFieldToken", "AcceptFieldToken", 0, [("handle", fieldRvaFixture && spanFixture ? 51 : 15)], PublicStaticMethod),
                     new("Widget.GuardStaticsAndTokens", "GuardStaticsAndTokens", 9, [("delta", 5)], PublicStaticMethod),
                     new("Widget.StandaloneClassInit", "StandaloneClassInit", 5, [], PublicStaticMethod),
                     new("Widget.MutateFieldsAndBarriers", "MutateFieldsAndBarriers", 5, [("label", 9)], PublicInstanceMethod),
@@ -325,7 +452,7 @@ internal static partial class ManagedRecoveryTests
                         [("len", 5), ("pairs", 27), ("rawObj", 1)],
                         PublicStaticMethod
                     ),
-                    new("Widget.MakePair", "MakePair", 19, [("x", 5), ("y", 5)], PublicStaticMethod),
+                    new("Widget.MakePair", "MakePair", 19, [("x", fieldRvaFixture ? 19 : 5), ("y", 5)], PublicStaticMethod),
                     new("Widget.SumPairViaStack", "SumPairViaStack", 5, [("a", 5), ("b", 5)], PublicStaticMethod),
                     new("Widget.CallResolvedGeneric", "CallResolvedGeneric", 5, [("v", 5)], PublicStaticMethod),
                     new("Widget.CallAmbiguousGeneric", "CallAmbiguousGeneric", 5, [("v", 5)], PublicStaticMethod),
@@ -333,8 +460,8 @@ internal static partial class ManagedRecoveryTests
                 ]
             ),
             new(
-                "Demo",
-                "GenericUtil",
+                spanElementsFixture ? "System.Runtime.InteropServices" : "Demo",
+                spanElementsFixture ? "MemoryMarshal" : "GenericUtil",
                 25,
                 1,
                 TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed,
@@ -345,7 +472,20 @@ internal static partial class ManagedRecoveryTests
                 [],
                 [
                     new("GenericUtil.Identity", "Identity", 29, [("value", 29)], PublicStaticMethod, GenericContainerIndex: 0),
-                    new("GenericUtil.Uninstantiated", "Uninstantiated", 29, [("value", 29)], PublicStaticMethod, GenericContainerIndex: 1),
+                    new(
+                        "GenericUtil.Uninstantiated",
+                        spanConstructionPattern == 1 ? "CreateReadOnlySpan"
+                            : spanElementsFixture ? "GetReference"
+                            : "Uninstantiated",
+                        spanElementsFixture
+                            ? (runtimeTypeFixture ? 61 : 53) + (fixedBufferFixture ? 1 : 0) + (spanConstructionPattern == 1 ? 2 : 1)
+                            : 29,
+                        spanConstructionPattern == 1
+                            ? [("pointer", (runtimeTypeFixture ? 61 : 53) + (fixedBufferFixture ? 1 : 0) + 1), ("length", 5)]
+                            : [("value", spanElementsFixture ? (runtimeTypeFixture ? 61 : 53) + (fixedBufferFixture ? 1 : 0) + 2 : 29)],
+                        PublicStaticMethod,
+                        GenericContainerIndex: 1
+                    ),
                 ]
             ),
             new("System", "Byte", 36, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []),
@@ -360,7 +500,7 @@ internal static partial class ManagedRecoveryTests
                 false,
                 -1,
                 [],
-                [new("Flag", 40), new("Value", 31)],
+                referencePaddingFixture ? [new("Value", 43), new("Flag", 4)] : [new("Flag", boolPaddingFixture ? 4 : 40), new("Value", 31)],
                 []
             ),
             new(
@@ -391,6 +531,72 @@ internal static partial class ManagedRecoveryTests
             ),
         };
 
+        if (spanFixture)
+        {
+            typeSpecs.Add(
+                new(
+                    "System",
+                    pinnableSpanFixture ? "Pinnable`1" : "ByReference`1",
+                    44,
+                    pinnableSpanFixture ? 1 : 2,
+                    TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                    !pinnableSpanFixture,
+                    false,
+                    -1,
+                    [],
+                    pinnableSpanFixture ? [new("Data", 47)] : [new("_value", 35)],
+                    [],
+                    GenericContainerIndex: 2
+                )
+            );
+            typeSpecs.Add(
+                new(
+                    "System",
+                    "ReadOnlySpan`1",
+                    45,
+                    2,
+                    TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                    true,
+                    false,
+                    -1,
+                    [],
+                    pinnableSpanFixture
+                        ? [new("_pinnable", 48), new("_byteOffset", 35), new("_length", 31)]
+                        : [new("_pointer", 48), new("_length", 31)],
+                    [
+                        new("ReadOnlySpan.Slice", "Slice", 49, [("start", 5), ("length", 5)], PublicInstanceMethod),
+                        new(
+                            "ReadOnlySpan.Constructor",
+                            ".ctor",
+                            0,
+                            spanConstructionPattern == 2 ? [("array", 26)] : [("pointer", 51), ("length", 5)],
+                            (ushort)(
+                                (spanConstructionPattern == 1 ? MethodAttributes.Private : MethodAttributes.Public)
+                                | MethodAttributes.SpecialName
+                                | MethodAttributes.RTSpecialName
+                            )
+                        ),
+                    ],
+                    GenericContainerIndex: 3
+                )
+            );
+            typeSpecs.Add(
+                new(
+                    "System",
+                    "ThrowHelper",
+                    46,
+                    1,
+                    TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed,
+                    false,
+                    false,
+                    -1,
+                    [],
+                    [],
+                    [new("ThrowHelper.Range", "ThrowArgumentOutOfRangeException", 0, [], PublicStaticMethod)]
+                )
+            );
+        }
+
         // Compute exact method indices and rebuild VTableMethodDefs for BaseWidget and Widget.
         var methodKeys = new Dictionary<int, string>();
         var flatMethods = new List<(int DeclaringTypeIdx, MethodSpecDef Spec)>();
@@ -398,6 +604,75 @@ internal static partial class ManagedRecoveryTests
         var flatParams = new List<(string Name, int TypeRef)>();
         var flatInterfaces = new List<int>();
         var flatVTable = new List<uint>();
+
+        if (runtimeTypeFixture)
+        {
+            var first = spanFixture ? 52 : 44;
+            typeSpecs.Add(new("System", "Char", first, 2, TypeAttributes.Public | TypeAttributes.Sealed, true, false, -1, [], [], []));
+            typeSpecs.Add(
+                new("Unity.IL2CPP.Metadata", "__Il2CppFullySharedGenericType", first + 1, 1, TypeAttributes.Public, false, false, -1, [], [], [])
+            );
+            typeSpecs.Add(
+                new("Unity.IL2CPP.Metadata", "__Il2CppFullySharedGenericStructType", first + 2, 2, TypeAttributes.Public, true, false, -1, [], [], [])
+            );
+            typeSpecs.Add(new("Demo", "InheritedWidget", first + 3, 24, TypeAttributes.Public, false, false, -1, [], [], []));
+            typeSpecs.Add(
+                new(
+                    "Demo",
+                    "IInheritedCompute",
+                    first + 4,
+                    1,
+                    TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract,
+                    false,
+                    false,
+                    -1,
+                    [21],
+                    [],
+                    []
+                )
+            );
+            typeSpecs.Add(new("Demo", "InheritedImplementation", first + 5, 1, TypeAttributes.Public, false, false, -1, [first + 4], [], []));
+            if (spanFixture)
+                typeSpecs.Add(
+                    new(
+                        "Demo",
+                        "GenericValue`1",
+                        58,
+                        2,
+                        TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed,
+                        true,
+                        false,
+                        -1,
+                        [],
+                        [new("Value", 59)],
+                        [new("GenericValue.Copy", "Copy", 60, [("tag", 5)], PublicInstanceMethod)],
+                        GenericContainerIndex: 4
+                    )
+                );
+        }
+
+        if (fixedBufferFixture)
+            typeSpecs.Add(
+                new(
+                    "System.Runtime.CompilerServices",
+                    "UnsafeValueTypeAttribute",
+                    runtimeTypeFixture
+                        ? spanFixture
+                            ? 61
+                            : 50
+                        : spanFixture
+                            ? 53
+                            : 44,
+                    1,
+                    TypeAttributes.Public,
+                    false,
+                    false,
+                    -1,
+                    [],
+                    [],
+                    []
+                )
+            );
 
         var methodIdxByKey = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var tIdx = 0; tIdx < typeSpecs.Count; tIdx++)
@@ -464,8 +739,26 @@ internal static partial class ManagedRecoveryTests
         Section("events", static _ => { });
         Section("properties", static _ => { });
         Section("parameterDefaultValues", static _ => { });
-        Section("fieldDefaultValues", static _ => { });
-        Section("fieldAndParameterDefaultValueData", static _ => { });
+        Section(
+            "fieldDefaultValues",
+            w =>
+            {
+                if (fieldRvaFixture)
+                {
+                    w.Write(typeSpecs.TakeWhile(static t => t.Name != "Widget").Sum(static t => t.Fields.Length) + 3);
+                    w.Write(5);
+                    w.Write(0);
+                }
+            }
+        );
+        Section(
+            "fieldAndParameterDefaultValueData",
+            w =>
+            {
+                if (fieldRvaFixture)
+                    w.Write(0x12345678);
+            }
+        );
         Section("fieldMarshaledSizes", static _ => { });
 
         // Build per-type start ranges while serializing TypeDefinitions, Methods, Parameters, Fields, VTableMethods, Interfaces.
@@ -562,7 +855,9 @@ internal static partial class ManagedRecoveryTests
                     w.Write(m.Flags);
                     w.Write(
                         (ushort)(
-                            internalCallFixture && m.Key == "Widget.StandaloneClassInit" ? System.Reflection.MethodImplAttributes.InternalCall : 0
+                            internalCallFixture && m.Key == "Widget.StandaloneClassInit" || recoveredInternalCall && m.Key == "Widget.SumPairViaStack"
+                                ? System.Reflection.MethodImplAttributes.InternalCall
+                                : 0
                         )
                     ); // implFlags
                     w.Write(m.Slot);
@@ -605,18 +900,36 @@ internal static partial class ManagedRecoveryTests
             "genericParameters",
             w =>
             {
-                for (var cIdx = 0; cIdx < 2; cIdx++)
+                for (
+                    var cIdx = 0;
+                    cIdx
+                        < (
+                            spanFixture
+                                ? runtimeTypeFixture
+                                    ? 5
+                                    : 4
+                                : 2
+                        );
+                    cIdx++
+                )
                 {
                     w.Write(cIdx); // ownerIndex = container cIdx
                     w.Write(genericTNameIdx);
                     w.Write((short)0); // constraintsStart
-                    w.Write((short)0); // constraintsCount
+                    w.Write((short)(constrainedGenericFixture && cIdx == 0 ? 1 : 0)); // constraintsCount
                     w.Write((ushort)0); // num
                     w.Write((ushort)0); // flags
                 }
             }
         );
-        Section("genericParameterConstraints", static _ => { });
+        Section(
+            "genericParameterConstraints",
+            w =>
+            {
+                if (constrainedGenericFixture)
+                    w.Write(21); // ICompute constrains Identity<T>.
+            }
+        );
         Section(
             "genericContainers",
             w =>
@@ -630,6 +943,21 @@ internal static partial class ManagedRecoveryTests
                 w.Write(1); // typeArgc
                 w.Write(1); // isMethod = 1
                 w.Write(1); // genericParameterStart = 1
+                if (spanFixture)
+                    for (var index = 2; index < 4; index++)
+                    {
+                        w.Write(30 + index); // ByReference<T> and ReadOnlySpan<T> type definitions.
+                        w.Write(1);
+                        w.Write(0);
+                        w.Write(index);
+                    }
+                if (spanFixture && runtimeTypeFixture)
+                {
+                    w.Write(41); // GenericValue<T> follows the runtime-type fixtures.
+                    w.Write(1);
+                    w.Write(0);
+                    w.Write(4);
+                }
             }
         );
 
@@ -650,7 +978,17 @@ internal static partial class ManagedRecoveryTests
                     w.Write(vt);
             }
         );
-        Section("interfaceOffsets", static _ => { });
+        Section(
+            "interfaceOffsets",
+            w =>
+            {
+                if (constrainedGenericFixture)
+                {
+                    w.Write(21); // ICompute
+                    w.Write(2); // Widget.Compute is the third vtable entry.
+                }
+            }
+        );
 
         Section(
             "typeDefinitions",
@@ -681,7 +1019,7 @@ internal static partial class ManagedRecoveryTests
                     w.Write((ushort)0); // nestedTypeCount
                     w.Write(r.VTableCount);
                     w.Write(r.IfaceCount);
-                    w.Write((ushort)0); // interfaceOffsetsCount
+                    w.Write((ushort)(constrainedGenericFixture && r.ByVal == 24 ? 1 : 0)); // interfaceOffsetsCount
                     w.Write(r.Bitfield);
                     w.Write(r.Token);
                 }
@@ -701,7 +1039,7 @@ internal static partial class ManagedRecoveryTests
                 w.Write(-1); // entryPointIndex
                 w.Write(1u); // token
                 w.Write(0); // customAttributeStart
-                w.Write(0u); // customAttributeCount
+                w.Write(fixedBufferFixture ? 1u : 0u); // customAttributeCount
             }
         );
 
@@ -738,8 +1076,27 @@ internal static partial class ManagedRecoveryTests
             }
         );
         Section("referencedAssemblies", static _ => { });
-        Section("attributeData", static _ => { });
-        Section("attributeDataRange", static _ => { });
+        Section(
+            "attributeData",
+            w =>
+            {
+                if (fixedBufferFixture)
+                    w.Write((byte)0);
+            }
+        );
+        Section(
+            "attributeDataRange",
+            w =>
+            {
+                if (fixedBufferFixture)
+                {
+                    w.Write(0x02000015u); // InnerPair models compiler-generated repeated storage.
+                    w.Write(0u);
+                    w.Write(0u);
+                    w.Write(1u);
+                }
+            }
+        );
         Section("unresolvedVirtualCallParameterTypes", static _ => { });
         Section("unresolvedVirtualCallParameterRanges", static _ => { });
         Section("windowsRuntimeTypeNames", static _ => { });
@@ -762,7 +1119,16 @@ internal static partial class ManagedRecoveryTests
         uint methodRgctxOff,
         bool internalCallFixture,
         bool directInternalCall,
-        bool noreturnAcceptFieldToken
+        bool noreturnAcceptFieldToken,
+        bool spanFixture,
+        bool runtimeTypeFixture,
+        bool pinnableSpanFixture,
+        bool fixedBufferFixture,
+        bool memoryMoveFixture,
+        bool spanElementsFixture,
+        int classInitPattern,
+        bool fieldRvaFixture,
+        bool nativeCloneFixture
     )
     {
         var data = new byte[0x6000]; // Mapped at DataBase (0x10000..0x15FFF)
@@ -887,7 +1253,7 @@ internal static partial class ManagedRecoveryTests
             new(Il2CppTypeEnum.IL2CPP_TYPE_SZARRAY, TypeRefVa(19)), // 27 InnerPair[]
             new(Il2CppTypeEnum.IL2CPP_TYPE_I4, 6, ValueType: true, ByRef: true), // 28 ref Int32
             new(Il2CppTypeEnum.IL2CPP_TYPE_MVAR, 0), // 29 !0 (T)
-            new(Il2CppTypeEnum.IL2CPP_TYPE_I4, 6, ValueType: true, Attrs: 0x0016), // 30 public static int
+            new(Il2CppTypeEnum.IL2CPP_TYPE_I4, 6, ValueType: true, Attrs: fieldRvaFixture ? (ushort)0x0116 : (ushort)0x0016), // 30 public static int, optional RVA
             new(Il2CppTypeEnum.IL2CPP_TYPE_I4, 6, ValueType: true, Attrs: 0x0006), // 31 public int
             new(Il2CppTypeEnum.IL2CPP_TYPE_STRING, 10, Attrs: 0x0006), // 32 public string
             new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 20, ValueType: true, Attrs: 0x0006), // 33 public InnerPair
@@ -903,6 +1269,81 @@ internal static partial class ManagedRecoveryTests
             new(Il2CppTypeEnum.IL2CPP_TYPE_OBJECT, 1, Attrs: 0x0001), // 43 private object
         };
 
+        if (spanFixture)
+        {
+            typeEntries =
+            [
+                .. typeEntries,
+                new(
+                    pinnableSpanFixture ? Il2CppTypeEnum.IL2CPP_TYPE_CLASS : Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE,
+                    32,
+                    ValueType: !pinnableSpanFixture
+                ), // 44 ByReference<T> or Pinnable<T>
+                new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 33, ValueType: true), // 45 ReadOnlySpan<T>
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, 34), // 46 ThrowHelper
+                new(Il2CppTypeEnum.IL2CPP_TYPE_VAR, 2), // 47 ByReference<T>.T
+                new(Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST, 0x11500, ValueType: !pinnableSpanFixture, Attrs: 1), // 48 ByReference<Span.T> or Pinnable<Span.T>
+                new(Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST, 0x11510, ValueType: true), // 49 ReadOnlySpan<Span.T>
+                new(Il2CppTypeEnum.IL2CPP_TYPE_VAR, 3), // 50 ReadOnlySpan<T>.T
+                fieldRvaFixture ? new(Il2CppTypeEnum.IL2CPP_TYPE_PTR, TypeRefVa(0)) : new(Il2CppTypeEnum.IL2CPP_TYPE_VAR, 3, ByRef: true), // 51 void* or ref ReadOnlySpan<T>.T
+            ];
+            Words(0x11500, TypeRefVa(44), 0x11530, 0, 0);
+            Words(0x11510, TypeRefVa(45), 0x11530, 0, 0);
+            Words(0x11530, 1, 0x11550);
+            Words(0x11550, TypeRefVa(50));
+            if (!runtimeTypeFixture)
+            {
+                typeEntries = [.. typeEntries, new(Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST, 0x11560, ValueType: true, Attrs: 6)];
+                Words(0x11560, TypeRefVa(45), 0x11580, 0, 0);
+                Words(0x11580, 1, 0x11590);
+                Words(0x11590, TypeRefVa(5));
+            }
+        }
+
+        if (runtimeTypeFixture)
+        {
+            var first = spanFixture ? 35u : 32u;
+            typeEntries =
+            [
+                .. typeEntries,
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CHAR, first, ValueType: true, Attrs: 1),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, first + 1),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, first + 2, ValueType: true),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, first + 3),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, first + 4),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, first + 5),
+            ];
+            if (spanFixture)
+            {
+                typeEntries =
+                [
+                    .. typeEntries,
+                    new(Il2CppTypeEnum.IL2CPP_TYPE_VALUETYPE, 41, ValueType: true),
+                    new(Il2CppTypeEnum.IL2CPP_TYPE_VAR, 4, Attrs: 6),
+                    new(Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST, 0x11560, ValueType: true),
+                ];
+                Words(0x11560, TypeRefVa(58), 0x11580, 0, 0);
+                Words(0x11580, 1, 0x11590);
+                Words(0x11590, TypeRefVa(59));
+            }
+        }
+
+        if (fixedBufferFixture)
+            typeEntries = [.. typeEntries, new(Il2CppTypeEnum.IL2CPP_TYPE_CLASS, (uint)(typeCount - 1))];
+        if (spanElementsFixture)
+        {
+            var genericArgument = typeEntries.Length;
+            typeEntries =
+            [
+                .. typeEntries,
+                new(Il2CppTypeEnum.IL2CPP_TYPE_MVAR, 1),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_MVAR, 1, ByRef: true),
+                new(Il2CppTypeEnum.IL2CPP_TYPE_GENERICINST, 0x11600, ValueType: true),
+            ];
+            Words(0x11600, TypeRefVa(45), 0x11620, 0, 0);
+            Words(0x11620, 1, 0x11630);
+            Words(0x11630, TypeRefVa(genericArgument));
+        }
         for (var i = 0; i < typeEntries.Length; i++)
         {
             var e = typeEntries[i];
@@ -919,7 +1360,16 @@ internal static partial class ManagedRecoveryTests
         Words(0x10730, 0x10700, 0x10710);
 
         // MethodSpecs (2 entries at 0x10750: Identity<int> and Identity<object>, MethodDef = methodCount - 2):
-        var identityMethodDefIdx = (uint)(methodCount - 2);
+        var identityMethodDefIdx = (uint)(
+            methodCount
+            - (
+                spanFixture
+                    ? runtimeTypeFixture
+                        ? 6
+                        : 5
+                    : 2
+            )
+        );
         Words(0x10750, identityMethodDefIdx, uint.MaxValue, 0);
         Words(0x1075C, identityMethodDefIdx, uint.MaxValue, 1);
 
@@ -941,6 +1391,8 @@ internal static partial class ManagedRecoveryTests
         Words(0x10920, 8, 16);
         Words(0x10930, 8);
         Words(0x10940, 12, 16, 20, 0, 4, uint.MaxValue);
+        if (spanFixture && !runtimeTypeFixture)
+            U32(0x10958, 28);
         Words(0x10960, 8, 12, 16, 20, 32); // Il2CppDelegate invocation fields.
         Words(0x10980, 8, 12);
         Words(0x10990, 8);
@@ -958,6 +1410,23 @@ internal static partial class ManagedRecoveryTests
         U32(0x10800 + 29 * 4, 0x10980);
         U32(0x10800 + 30 * 4, 0x10990);
         U32(0x10800 + 31 * 4, 0x109A0);
+
+        if (spanFixture)
+        {
+            U32(0x10800 + 32 * 4, 0x10900);
+            U32(0x10800 + 33 * 4, pinnableSpanFixture ? 0x109D0u : 0x10910u);
+            if (pinnableSpanFixture)
+                Words(0x109D0, 8, 12, 16);
+        }
+
+        if (runtimeTypeFixture)
+        {
+            Words(0x109C0, 8, 12);
+            U32(0x10800 + 10 * 4, 0x109C0);
+            U32(0x10800 + 6 * 4, 0x10900);
+            if (spanFixture)
+                U32(0x10800 + 41 * 4, 0x10900);
+        }
 
         // TypeDefinitionSizes (typeCount pointers at 0x10A00; 16-byte structs at 0x10B00):
         uint[] instanceSizes =
@@ -995,11 +1464,19 @@ internal static partial class ManagedRecoveryTests
             16,
             12,
         ];
+        if (spanFixture && !runtimeTypeFixture)
+            instanceSizes[25] = pinnableSpanFixture ? 40u : 36u;
         for (var i = 0; i < typeCount; i++)
         {
             var szVa = 0x10B00u + (uint)(i * 16);
             U32(0x10A00u + (uint)(i * 4), szVa);
-            var instSz = i < instanceSizes.Length ? instanceSizes[i] : 8u;
+            var instSz =
+                i < instanceSizes.Length ? instanceSizes[i]
+                : i == 32 ? 12u
+                : i == 33
+                    ? pinnableSpanFixture ? 20u
+                        : 16u
+                : 8u;
             var staticSz = i switch
             {
                 23 => 4u,
@@ -1089,6 +1566,7 @@ internal static partial class ManagedRecoveryTests
         U32(UsageTypeException, UsageToken(1, 18));
         U32(UsageIl2CppTypeWidget, UsageToken(2, 24));
         U32(UsageFieldWidgetSharedTotal, UsageToken(4, 0));
+        U32(UsageFieldRvaSharedTotal, UsageToken(7, 0));
         U32(UsageMethodWidgetEval, UsageToken(3, 7)); // Widget.Eval
         U32(UsageMethodGenericInt, UsageToken(6, 0)); // MethodSpec 0: Identity<int>
         U32(UsageMethodGenericObj, UsageToken(6, 1)); // MethodSpec 1: Identity<object>
@@ -1106,7 +1584,10 @@ internal static partial class ManagedRecoveryTests
             StrInvalidCastEx,
             internalCallFixture,
             directInternalCall,
-            noreturnAcceptFieldToken
+            noreturnAcceptFieldToken,
+            memoryMoveFixture,
+            classInitPattern,
+            nativeCloneFixture
         );
     }
 }

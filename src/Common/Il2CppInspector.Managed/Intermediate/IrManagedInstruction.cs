@@ -72,6 +72,12 @@ public sealed record IrSlotStore(ulong Address, int SlotIndex, TypeInfo SlotType
 /// <summary>Zero-initializes the value storage addressed by a managed <c>byref</c> pointer (<c>initobj</c>).</summary>
 public sealed record IrInitValue(ulong Address, IrValue TargetAddress, TypeInfo ValueType) : IrInstruction(Address);
 
+/// <summary>Fills a byte-addressable unmanaged memory range (<c>unaligned. 1; initblk</c>).</summary>
+public sealed record IrMemoryFill(ulong Address, IrValue TargetAddress, IrValue ByteValue, IrValue ByteCount) : IrInstruction(Address);
+
+/// <summary>Copies a raw byte range, preserving the original source bytes when the ranges overlap.</summary>
+public sealed record IrMemoryCopy(ulong Address, IrValue TargetAddress, IrValue SourceAddress, IrValue ByteCount) : IrInstruction(Address);
+
 /// <summary>Loads an instance field or nested value-type subfield chain from an object or <c>byref</c> receiver (<c>ldfld</c>).</summary>
 public sealed record IrFieldLoad(ulong Address, IrValue Instance, ImmutableArray<FieldInfo> FieldChain, IrValue Result) : IrInstruction(Address);
 

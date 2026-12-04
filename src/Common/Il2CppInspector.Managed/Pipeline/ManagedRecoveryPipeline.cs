@@ -210,9 +210,15 @@ public sealed class ManagedRecoveryPipeline
 
             case RecoveryStatus.Complete:
                 var emission = _emitter.Emit(recoveryResult.Body, destinationMethod, resolver, cancellationToken);
+                if (emission.Status == EmissionStatus.Emitted)
+                {
+                    // A recovered implementation is executable CIL. Retaining the
+                    // runtime declaration flag would make the CLR ignore its body.
+                    destinationMethod.IsInternalCall = false;
+                    return RecordOutcome(new(method, MethodPipelineStatus.Complete, emission.Body, []), retainOutcomes);
+                }
                 return emission.Status switch
                 {
-                    EmissionStatus.Emitted => RecordOutcome(new(method, MethodPipelineStatus.Complete, emission.Body, []), retainOutcomes),
                     EmissionStatus.BlockedByUnresolved => RecordOutcome(
                         new(method, MethodPipelineStatus.Partial, null, MapEmissionDiagnostics(method, emission.Diagnostics)),
                         retainOutcomes

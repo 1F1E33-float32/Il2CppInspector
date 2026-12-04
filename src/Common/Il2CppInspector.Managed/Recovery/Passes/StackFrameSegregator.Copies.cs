@@ -207,7 +207,7 @@ internal static partial class StackFrameSegregator
             instruction is IrDirectCall { Arguments: [var cDst, var cSrc, var cLen] } call
             && call.Target.ManagedMethods.IsEmpty
             && frontend.TryIdentifyHelper(call.Target, layout.HelperHints, out var helper)
-            && helper.Kind == RuntimeHelperKind.MemoryCopy
+            && helper.Kind is RuntimeHelperKind.MemoryCopy or RuntimeHelperKind.MemoryMove
         )
         {
             destination = cDst;

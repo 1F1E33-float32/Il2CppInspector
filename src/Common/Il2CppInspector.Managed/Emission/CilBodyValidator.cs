@@ -1150,6 +1150,15 @@ public static class CilBodyValidator
                     return Fail("initobj requires a pointer or byref.");
                 return AdvanceNext();
 
+            case Code.Initblk:
+                if (!pop(out var byteCount) || byteCount.Kind is not (StackSlotKind.I4 or StackSlotKind.NativeInt))
+                    return Fail("initblk length must be int32 or native int.");
+                if (!pop(out var byteValue) || byteValue.Kind != StackSlotKind.I4)
+                    return Fail("initblk fill value must be int32.");
+                if (!pop(out var fillPointer) || fillPointer.Kind is not (StackSlotKind.ByRef or StackSlotKind.NativeInt))
+                    return Fail("initblk requires a pointer or byref.");
+                return AdvanceNext();
+
             case Code.Sizeof:
                 if (inst.Operand is not ITypeDefOrRef)
                     return Fail("sizeof requires an ITypeDefOrRef operand.");

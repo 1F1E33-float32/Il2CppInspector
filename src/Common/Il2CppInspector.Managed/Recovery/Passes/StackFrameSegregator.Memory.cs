@@ -160,6 +160,38 @@ internal static partial class StackFrameSegregator
                             }
                         }
                         if (
+                            source is IrIndirectStore primitive
+                            && primitive.ValueType.IsValueType
+                            && !primitive.ValueType.IsGenericParameter
+                            && !Il2CppRuntimeLayout.IsStructAggregate(primitive.ValueType)
+                            && read.Offset == cell.Offset
+                            && read.Width == cell.Width
+                        )
+                        {
+                            // A complete primitive store already holds the scalar
+                            // value. Its runtime backing field is not an object to
+                            // dereference after forwarding the return buffer.
+                            if (primitive.Value.Type == narrow.Result.Type && read.Width * 8 == IrSemantics.GetBitWidth(narrow.Result.Type))
+                                replacements.Add(narrow.Result.Id, primitive.Value);
+                            else
+                            {
+                                var primitiveProjection = ImmutableArray.CreateBuilder<IrInstruction>();
+                                var value = primitive.Value;
+                                if (value.Type is IrType.Float32 or IrType.Float64)
+                                {
+                                    var raw = new IrValue(nextId++, value.Type == IrType.Float32 ? IrType.Int32 : IrType.Int64);
+                                    primitiveProjection.Add(new IrNumeric(narrow.Address, IrNumericOperation.Reinterpret, [value], raw));
+                                    value = raw;
+                                }
+                                if (narrow.Result.Type is IrType.Float32 or IrType.Float64)
+                                    primitiveProjection.Add(new IrNumeric(narrow.Address, IrNumericOperation.Reinterpret, [value], narrow.Result));
+                                else
+                                    MemoryAccessNormalizer.ProjectInteger(narrow, value, 0, ref nextId, primitiveProjection);
+                                projections.Add(narrow, primitiveProjection.ToImmutable());
+                            }
+                            break;
+                        }
+                        if (
                             source is IrIndirectStore typed
                             && read.Offset >= cell.Offset
                             && read.Offset + read.Width <= cell.Offset + cell.Width
@@ -349,6 +381,11 @@ internal static partial class StackFrameSegregator
             {
                 if (use.Writes && !use.Reads)
                     live.RemoveWhere(c => use.Offset <= c.Offset && use.Offset + use.Width >= c.Offset + c.Width);
+            }
+            // A call can read an input that aliases its return buffer. Account
+            // for all reads before the instruction, independent of ABI ordering.
+            foreach (var use in uses)
+            {
                 if (use.Reads)
                     live.UnionWith(cells.Where(c => Overlaps(c, use)));
             }

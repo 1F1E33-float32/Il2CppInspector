@@ -66,6 +66,7 @@ public sealed class Il2CppRuntimeLayout
     private readonly ConcurrentDictionary<ulong, ResolvedMetadataUsage> _resolvedUsages = new();
     private readonly ConcurrentDictionary<ulong, ResolvedMetadataUsage> _runtimeTypeGlobals = new();
     private readonly ConcurrentDictionary<TypeInfo, ComputedTypeLayout> _typeLayouts = new();
+    private readonly ConcurrentDictionary<TypeInfo, bool> _repeatedStorage = new();
     private readonly ConcurrentDictionary<TypeInfo, MethodBase[]> _vtableCache = new();
     private Dictionary<(string ModuleName, uint Token), ImmutableArray<Il2CppRgctxDefinition>> _rgctxByModuleToken;
     private readonly Lock _rgctxLock = new();
@@ -82,11 +83,14 @@ public sealed class Il2CppRuntimeLayout
     internal int ClassFieldsOffset { get; }
     internal int FieldRecordSize { get; }
     internal int ClassStackSlotSizeOffset { get; }
+    internal int ClassValueTypeFlagOffset { get; }
+    internal ulong ClassValueTypeFlagMask { get; }
     public int ClassCctorFinishedOffset { get; }
     public int ClassByvalArgOffset { get; }
     public int MethodKlassOffset { get; }
     internal int MethodCodeOffset { get; }
     internal int MethodVirtualCodeOffset { get; }
+    internal int MethodInvokerOffset { get; }
     internal int MethodSlotOffset { get; }
     internal (int Depth, int Hierarchy) ClassHierarchyLayout { get; }
     public int MethodRgctxDataOffset { get; }
@@ -227,6 +231,7 @@ public sealed class Il2CppRuntimeLayout
         var methodStruct = cppTypes.GetComplexType("MethodInfo");
         MethodCodeOffset = methodStruct?["methodPointer"]?.OffsetBytes ?? -1;
         MethodVirtualCodeOffset = methodStruct?["virtualMethodPointer"]?.OffsetBytes ?? -1;
+        MethodInvokerOffset = methodStruct?["invoker_method"]?.OffsetBytes ?? -1;
         MethodSlotOffset = methodStruct?["slot"]?.OffsetBytes ?? -1;
         MethodKlassOffset = methodStruct?["klass"]?.OffsetBytes ?? methodStruct?["declaring_type"]?.OffsetBytes ?? -1;
         MethodRgctxDataOffset = methodStruct?.Flattened["rgctx_data"]?.OffsetBytes ?? -1;
@@ -235,6 +240,9 @@ public sealed class Il2CppRuntimeLayout
         ClassFieldsOffset = ResolveClassFieldOffset(mergedClass, class0, class1, class1BaseOffset, "fields");
         FieldRecordSize = fieldStruct?.SizeBytes ?? -1;
         ClassStackSlotSizeOffset = ResolveClassFieldOffset(mergedClass, class0, class1, class1BaseOffset, "stack_slot_size");
+        var valueTypeFlag = cppTypes.GetComplexType("Il2CppType")?["valuetype"];
+        ClassValueTypeFlagOffset = valueTypeFlag is { BitfieldSize: 1 } ? ClassByvalArgOffset + valueTypeFlag.OffsetBytes : -1;
+        ClassValueTypeFlagMask = valueTypeFlag is { BitfieldSize: 1 } ? 1UL << valueTypeFlag.BitfieldLSB : 0;
         var interfacePair = cppTypes.GetComplexType("Il2CppRuntimeInterfaceOffsetPair");
         InterfaceDispatchLayout = (
             mergedClass["interfaceOffsets"]?.OffsetBytes ?? -1,
@@ -802,6 +810,82 @@ public sealed class Il2CppRuntimeLayout
     /// <summary>Returns the element byte stride of a single-dimensional array of <paramref name="elementType"/>.</summary>
     public int GetArrayElementStride(TypeInfo elementType) => GetValueStorageSize(elementType);
 
+    internal int GetInstanceStorageSize(TypeInfo type)
+    {
+        if (type.ContainsGenericParameters && GenericSubstitutionScope.Current is { } substitution)
+            type = substitution.ToConcrete(type);
+        return type.ContainsGenericParameters ? 0 : GetOrComputeLayout(type).ValueSize;
+    }
+
+    private bool HasRepeatedStorage(TypeInfo type) =>
+        _repeatedStorage.GetOrAdd(
+            type,
+            static t =>
+                t.IsValueType
+                && t.Definition.IsValid
+                && (t.HasInlineArray || t.GetCustomAttributes("System.Runtime.CompilerServices.UnsafeValueTypeAttribute").Length != 0)
+        );
+
+    internal bool TryResolveFixedBufferElement(
+        TypeInfo container,
+        bool isStatic,
+        bool valueAddress,
+        long offset,
+        int width,
+        out ImmutableArray<FieldInfo> chain,
+        out long elementOffset,
+        bool threadStatic = false
+    )
+    {
+        chain = [];
+        elementOffset = 0;
+        if (container is null || container.ContainsGenericParameters || width <= 0)
+            return false;
+        if (!isStatic && container.IsValueType && !valueAddress)
+            offset -= ObjectHeaderSize;
+        var prefix = ImmutableArray.CreateBuilder<FieldInfo>();
+        long remainingOffset = 0;
+        var found = Find(container, isStatic, offset, 0);
+        chain = found ? prefix.ToImmutable() : [];
+        elementOffset = found ? remainingOffset : 0;
+        return found;
+
+        bool Find(TypeInfo type, bool staticFields, long at, int depth)
+        {
+            if (depth > 8 || at < 0 || IsExplicitLayout(type))
+                return false;
+            var computed = GetOrComputeLayout(type);
+            var fields =
+                !staticFields ? computed.InstanceFields
+                : threadStatic ? computed.ThreadStaticFields
+                : computed.StaticFields;
+            if (!staticFields && HasRepeatedStorage(type))
+            {
+                if (
+                    fields is not [(var field, 0)]
+                    || !field.FieldType.IsPrimitive
+                    || IsStructAggregate(field.FieldType)
+                    || field.FieldType.FullName is "System.IntPtr" or "System.UIntPtr"
+                    || at > GetValueStorageSize(type) - width
+                )
+                    return false;
+                prefix.Add(field);
+                remainingOffset = at;
+                return true;
+            }
+            foreach (var (field, fieldOffset) in fields)
+            {
+                if (!IsStructAggregate(field.FieldType) || at < fieldOffset || at - fieldOffset > GetValueStorageSize(field.FieldType) - width)
+                    continue;
+                prefix.Add(field);
+                if (Find(field.FieldType, false, at - fieldOffset, depth + 1))
+                    return true;
+                prefix.RemoveAt(prefix.Count - 1);
+            }
+            return false;
+        }
+    }
+
     /// <summary>Returns whether <paramref name="type"/> is a non-primitive, non-enum struct aggregate.</summary>
     public static bool IsStructAggregate(TypeInfo type) =>
         type is not null
@@ -1085,12 +1169,22 @@ public sealed class Il2CppRuntimeLayout
         var effectiveOffset = !isStatic && targetType.IsValueType && !receiverIsValueAddress ? byteOffset - ObjectHeaderSize : byteOffset;
         if (effectiveOffset < 0)
             return false;
+        if (!isStatic && HasRepeatedStorage(targetType))
+            return false;
 
         var layoutInfo = GetOrComputeLayout(targetType);
         var rootFields =
             !isStatic ? layoutInfo.InstanceFields
             : isThreadStatic ? layoutInfo.ThreadStaticFields
             : layoutInfo.StaticFields;
+        var storageSize =
+            isStatic ? rootFields.Select(f => f.Offset + GetValueStorageSize(f.Field.FieldType)).DefaultIfEmpty(0).Max()
+            : targetType.IsValueType ? GetValueStorageSize(targetType)
+            : layoutInfo.ValueSize;
+        // A covered field does not prove that bytes beyond its container are
+        // padding. Wide writes through a primitive byref can span adjacent values.
+        if (effectiveOffset > storageSize - storeByteWidth)
+            return false;
         var results = ImmutableArray.CreateBuilder<(ImmutableArray<FieldInfo>, TypeInfo)>();
         var prefix = ImmutableArray.CreateBuilder<FieldInfo>();
 
@@ -1118,9 +1212,11 @@ public sealed class Il2CppRuntimeLayout
         var targetType = containerType.IsByRef || containerType.IsPointer ? containerType.ElementType : containerType;
         if (targetType is null || targetType.ContainsGenericParameters || (!isStatic && (targetType.IsArray || targetType.IsInterface)))
             return false;
-        if (!isStatic)
+        if (!isStatic && (IsExplicitLayout(targetType) || HasRepeatedStorage(targetType)))
+            return false;
+        if (!isStatic && targetType.IsValueType)
         {
-            if (!IsStructAggregate(targetType) || IsExplicitLayout(targetType))
+            if (!IsStructAggregate(targetType))
                 return false;
             var effectiveOffset = receiverIsValueAddress ? byteOffset : byteOffset - ObjectHeaderSize;
             var totalSize = GetValueStorageSize(targetType);
@@ -1130,9 +1226,15 @@ public sealed class Il2CppRuntimeLayout
             return IsUnoccupiedSequentialPadding(instanceFields, effectiveOffset, effectiveOffset + byteWidth, depth: 0);
         }
 
-        // Static / thread-static container: check if the range lies strictly inside pure padding of a static sequential struct field.
+        // Object and static containers may contain sequential structs. Only
+        // padding wholly inside such a field is eligible; object headers and
+        // gaps between independent fields are not struct padding.
         var layoutInfo = GetOrComputeLayout(targetType);
-        foreach (var (field, fieldOff) in isThreadStatic ? layoutInfo.ThreadStaticFields : layoutInfo.StaticFields)
+        var fields =
+            !isStatic ? layoutInfo.InstanceFields
+            : isThreadStatic ? layoutInfo.ThreadStaticFields
+            : layoutInfo.StaticFields;
+        foreach (var (field, fieldOff) in fields)
         {
             var fType = field.FieldType;
             var fSize = GetValueStorageSize(fType);
@@ -1162,7 +1264,7 @@ public sealed class Il2CppRuntimeLayout
             var fEnd = fieldOff + fSize;
             if (fEnd <= rangeStart || fieldOff >= rangeEnd)
                 continue;
-            if (!IsStructAggregate(fType) || IsExplicitLayout(fType))
+            if (!IsStructAggregate(fType) || IsExplicitLayout(fType) || HasRepeatedStorage(fType))
                 return false;
             var nestedFields = GetOrComputeLayout(fType).InstanceFields;
             var subStart = Math.Max(0, rangeStart - fieldOff);
@@ -1206,7 +1308,7 @@ public sealed class Il2CppRuntimeLayout
             }
 
             // Partial overlap is only valid when drilling into a struct aggregate.
-            if (!IsStructAggregate(fType))
+            if (!IsStructAggregate(fType) || HasRepeatedStorage(fType))
                 return false;
 
             prefix.Add(field);
@@ -1255,6 +1357,29 @@ public sealed class Il2CppRuntimeLayout
             }
         }
         return true;
+    }
+
+    internal bool TryGetInstanceFieldChainOffset(TypeInfo receiver, ImmutableArray<FieldInfo> chain, out long offset)
+    {
+        offset = 0;
+        foreach (var field in chain)
+        {
+            if (receiver.ContainsGenericParameters)
+            {
+                if (GenericSubstitutionScope.Current is not { } substitution)
+                    return false;
+                receiver = substitution.ToConcrete(receiver);
+                if (receiver.ContainsGenericParameters)
+                    return false;
+            }
+            var match = GetOrComputeLayout(receiver)
+                .InstanceFields.FirstOrDefault(f => f.Field.Index == field.Index && f.Field.Assembly == field.Assembly);
+            if (match.Field is null)
+                return false;
+            offset += match.Offset;
+            receiver = match.Field.FieldType;
+        }
+        return !chain.IsEmpty;
     }
 
     private ComputedTypeLayout GetOrComputeLayout(TypeInfo type) => _typeLayouts.GetOrAdd(type, t => ComputeTypeLayout(t, []));

@@ -26,8 +26,6 @@ internal static partial class AggregateCopyRecoverer
             var block = body.Blocks[b];
             for (var start = 0; start < block.Instructions.Length; start++)
             {
-                if (block.Instructions[start] is IrLoad chunk && TryCopyStorageChunk(body, block, start, chunk, defs, layout, types, out var copy))
-                    return copy;
                 if (
                     block.Instructions[start] is not IrLoad first
                     || !ChunkTargets(first, block, out var source, out var sourceOffset, out var firstTargets)
@@ -193,6 +191,10 @@ internal static partial class AggregateCopyRecoverer
                 }
             }
         }
+        foreach (var block in body.Blocks)
+            for (var index = 0; index < block.Instructions.Length; index++)
+                if (block.Instructions[index] is IrLoad chunk && TryCopyStorageChunk(body, block, index, chunk, defs, layout, types, out var copy))
+                    return copy;
         return body;
 
         bool TryCopyEmbeddedChunk(
@@ -391,12 +393,13 @@ internal static partial class AggregateCopyRecoverer
             return false;
         }
 
-        bool IsReturnBuffer(IrValue root) =>
-            nativeSignature is { UsesReturnBuffer: true, Parameters.Length: > 0 }
-            && !body.Blocks.IsEmpty
-            && !body.Blocks[0].Parameters.IsEmpty
-            && nativeSignature.Parameters[0].Role == AbiParameterRole.ReturnBuffer
-            && body.Blocks[0].Parameters[0] == root;
+        bool IsReturnBuffer(IrValue root)
+        {
+            if (nativeSignature is not { UsesReturnBuffer: true } || body.Blocks.IsEmpty)
+                return false;
+            var index = body.Blocks[0].Parameters.IndexOf(root);
+            return (uint)index < (uint)nativeSignature.Parameters.Length && nativeSignature.Parameters[index].Role == AbiParameterRole.ReturnBuffer;
+        }
 
         bool IsByValueEntryParameter(IrValue root) =>
             (uint)root.Id < (uint)types.Length
