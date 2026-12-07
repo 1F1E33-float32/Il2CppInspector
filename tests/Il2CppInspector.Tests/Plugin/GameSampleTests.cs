@@ -87,6 +87,12 @@ internal static class GameSampleTests
             "GameAssembly.dll",
             "types=96786 methods=854677 fields=497653 params=727351 literals=87661 typeRefs=970056 methodSpecs=894410 usages=547655 attributes=93854 Il2CppClass=0xD8 Il2CppClass.static_fields=0x40 Il2CppClass.vtable_count=0xC6 MethodInfo=0x40 MethodInfo.flags=0x2E Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x98"
         ),
+        // 0x1802A9110 decodes the tables; 0x1A1A73388 and 0x1802B91A0 establish the class/method layouts.
+        // 0x1802D8900 identifies assembly tokens, making all 97479 custom-attribute entries reachable.
+        ["ZZZ_CN_Windows_3.4.0"] = (
+            "GameAssembly.dll",
+            "types=100859 methods=889135 fields=519472 params=760228 literals=93976 typeRefs=1011968 methodSpecs=943329 usages=575770 attributes=97479 Il2CppClass=0xD8 Il2CppClass.static_fields=0x38 Il2CppClass.vtable_count=0xC4 MethodInfo=0x40 MethodInfo.flags=0x2C Il2CppCodeRegistration=0x98 Il2CppMetadataRegistration=0xA0"
+        ),
     };
 
     private static readonly string[] LayoutMembers =
@@ -120,6 +126,15 @@ internal static class GameSampleTests
         var package = Inspector
             .LoadFromFile(Path.Combine(directory, binary), requiresMetadata ? metadataPath : null, new LoadOptions { Game = gameId })
             .Single();
+        Check(
+            package.Assemblies.All(static assembly =>
+                (assembly.Token == 0 || assembly.Token >> 24 == 0x20)
+                && assembly.ReferencedAssemblyCount >= 0
+                && assembly.ReferencedAssemblyStart >= -1
+                && (assembly.ReferencedAssemblyCount == 0 || assembly.ReferencedAssemblyStart >= 0)
+            ),
+            $"{gameId} assembly tokens and reference ranges retain their metadata roles"
+        );
         var model = new TypeModel(package);
         var app = new AppModel(model, false).Build(plugin.DefaultUnityVersion);
         var objectHeaderSize = package.BinaryImage.Bits / 8 * 2;

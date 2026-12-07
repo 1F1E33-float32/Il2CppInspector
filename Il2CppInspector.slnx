@@ -78,6 +78,7 @@
   <Folder Name="/src/Plugins/ZZZ/">
     <Project Path="src/Plugins/ZZZ_CN_Windows_3.2.0/Il2CppInspector.Plugin.ZZZ_CN_Windows_3.2.0.csproj" />
     <Project Path="src/Plugins/ZZZ_CN_Windows_3.3.0/Il2CppInspector.Plugin.ZZZ_CN_Windows_3.3.0.csproj" />
+    <Project Path="src/Plugins/ZZZ_CN_Windows_3.4.0/Il2CppInspector.Plugin.ZZZ_CN_Windows_3.4.0.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Il2CppInspector.Tests/Il2CppInspector.Tests.csproj" />

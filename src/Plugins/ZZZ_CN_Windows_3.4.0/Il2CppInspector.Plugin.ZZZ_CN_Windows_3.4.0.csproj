@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>Il2CppInspector.Plugin.ZZZ</RootNamespace>
+  </PropertyGroup>
+  <Import Project="../Shared/Morax/Morax.props" />
+  <ItemGroup>
+    <ProjectReference Include="../../Common/Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+    <!-- Default values, generic reflection and split-vtable modeling are unchanged from 3.2.0. -->
+    <Compile Include="../ZZZ_CN_Windows_3.2.0/IL2CPP/ZzzDefaults.cs" Link="IL2CPP/ZzzDefaults.cs" />
+    <Compile Include="../ZZZ_CN_Windows_3.2.0/Model/ZzzNativeModel.cs" Link="Model/ZzzNativeModel.cs" />
+    <Compile Include="../ZZZ_CN_Windows_3.2.0/Reflection/ZzzReflectionAdapter.cs" Link="Reflection/ZzzReflectionAdapter.cs" />
+  </ItemGroup>
+</Project>
