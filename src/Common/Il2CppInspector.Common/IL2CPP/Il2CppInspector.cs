@@ -140,7 +140,20 @@ namespace Il2CppInspector
             //   the practice of taking someone else's work or ideas and passing them off as one's own.
             // Synonyms: copying, piracy, theft, strealing, infringement of copyright
 
-            var words = BinaryImage.ReadArray<ulong>(0, (int)BinaryImage.Length / (BinaryImage.Bits / 8));
+            uint start = 0;
+            var length = BinaryImage.Length;
+            if (BinaryImage is WasmReader)
+            {
+                // Wasm metadata slots live in linear memory. Instruction bytes can also decode as valid
+                // tokens, but exporting them as data would overwrite code in the disassembler.
+                var data = BinaryImage.GetSections().FirstOrDefault(static s => s.IsData);
+                if (data is null)
+                    return [];
+                start = data.ImageStart;
+                length = data.ImageLength;
+            }
+            var wordSize = (uint)BinaryImage.Bits / 8;
+            var words = BinaryImage.ReadArray<ulong>(start, (int)(length / wordSize));
             var usages = new List<MetadataUsage>();
 
             for (uint i = 0; i < words.Length; i++)
@@ -151,7 +164,7 @@ namespace Il2CppInspector
                     var encodedToken = (uint)metadataValue;
                     var usage = MetadataUsage.FromEncodedIndex(this, encodedToken);
 
-                    if (CheckMetadataUsageSanity(usage) && BinaryImage.TryMapFileOffsetToVA(i * ((uint)BinaryImage.Bits / 8), out var va))
+                    if (CheckMetadataUsageSanity(usage) && BinaryImage.TryMapFileOffsetToVA(start + i * wordSize, out var va))
                         usages.Add(MetadataUsage.FromEncodedIndex(this, encodedToken, va));
                 }
             }

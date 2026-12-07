@@ -63,8 +63,14 @@ internal static class WasmTests
                         "Wasm invokers and concrete generic methods reuse function-table resolution"
                     );
                     Check(
-                        package.MetadataUsages.Any(static u => u.VirtualAddress == 0x12300 && u.SourceIndex == 2),
-                        "Wasm shared metadata-usage decoding preserves linear-memory addresses"
+                        package
+                            .MetadataUsages.Select(static u => (u.VirtualAddress, u.Type, u.SourceIndex))
+                            .SequenceEqual([
+                                (0x12300ul, MetadataUsageType.MethodDef, 2),
+                                (0x12304ul, MetadataUsageType.MethodRef, 2),
+                                (0x12308ul, MetadataUsageType.TypeInfo, 0),
+                            ]),
+                        "Wasm metadata usages retain linear-memory tokens and exclude matching instruction bytes"
                     );
                 }
             }
@@ -199,6 +205,7 @@ internal static class WasmTests
             BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x1200 + i * 4), (uint)(3 + i));
         for (var i = 0; i < 2; i++)
             BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x1240 + i * 4), (uint)(6 + i));
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(0x1308), 0x20000001);
         var imports = Bytes(w =>
         {
             U(w, importedMemory ? 2u : 1u);
@@ -218,6 +225,17 @@ internal static class WasmTests
             U(w, 7);
             for (var i = 0; i < 5; i++)
             {
+                if (i == 4)
+                {
+                    // nop; unreachable; unreachable; local.get 0 begins with the bytes of a TypeInfo token.
+                    // Seven-byte repetitions cover every alignment used by the metadata-usage scanner.
+                    U(w, 32);
+                    w.Write(new byte[] { 1, 1, 0x7F });
+                    for (var j = 0; j < 4; j++)
+                        w.Write(new byte[] { 1, 0, 0, 0x20, 0, 0x1A, 1 });
+                    w.Write((byte)0x0B);
+                    continue;
+                }
                 U(w, (uint)(i + 2));
                 w.Write((byte)0);
                 for (var j = 0; j < i; j++)
