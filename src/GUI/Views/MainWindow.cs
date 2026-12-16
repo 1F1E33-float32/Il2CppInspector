@@ -21,7 +21,7 @@ internal sealed partial class MainWindow : Window
     private const int RecoverIlTargetIndex = 4;
     private readonly bool[] _targets = new bool[5];
     private readonly Button[] _targetButtons = new Button[5];
-    private readonly GamePicker _picker = new();
+    private readonly GamePicker _picker = new() { VerticalAlignment = VerticalAlignment.Top };
     private readonly TextBox _binary = Ui.Input("GameAssembly.dll, libil2cpp.so or .wasm");
     private readonly TextBox _metadata = Ui.Input("global-metadata.dat");
     private readonly TextBox _output = Ui.Input("Output directory");
@@ -42,7 +42,12 @@ internal sealed partial class MainWindow : Window
     private readonly Border _details = new();
     private readonly Canvas _settingsLayer = new();
     private readonly DispatcherTimer _pump = new() { Interval = TimeSpan.FromMilliseconds(33) };
-    private readonly StackPanel _launcherContent = new() { Spacing = 14, Margin = new Thickness(16, 16, 16, 24) };
+    private readonly Grid _launcherContent = new()
+    {
+        RowDefinitions = new RowDefinitions("*,Auto"),
+        Margin = new Thickness(16, 16, 16, 24),
+        VerticalAlignment = VerticalAlignment.Top,
+    };
     private Button _start;
     private readonly Border _settings;
     private AnalysisJob _selected;
@@ -79,16 +84,8 @@ internal sealed partial class MainWindow : Window
         _settingsLayer.Children.Add(_settings);
         _root.Children.Add(_settingsLayer);
         Content = _root;
-        _picker.SelectionChanged += () =>
-        {
-            UpdateInputs();
-            UpdateLauncherHeight();
-        };
-        _root.SizeChanged += (_, _) =>
-        {
-            UpdateLauncherHeight();
-            PositionSettings();
-        };
+        _picker.SelectionChanged += UpdateInputs;
+        _root.SizeChanged += (_, _) => PositionSettings();
         AddHandler(
             KeyDownEvent,
             (_, e) =>
@@ -121,6 +118,8 @@ internal sealed partial class MainWindow : Window
         };
         Closing += OnClosing;
         Closed += (_, _) => _pump.Stop();
+        _binary.TextChanged += (_, _) => FillCompanionInput(_binary, _metadata);
+        _metadata.TextChanged += (_, _) => FillCompanionInput(_metadata, _binary);
         RebuildDetails();
         UpdateInputs();
     }
@@ -128,9 +127,12 @@ internal sealed partial class MainWindow : Window
     private Control BuildLauncher()
     {
         _launcherContent.Children.Add(_picker);
-        _launcherContent.Children.Add(PathField("Binary", _binary));
-        _launcherContent.Children.Add(PathField("Metadata", _metadata));
-        _launcherContent.Children.Add(PathField("Output", _output));
+        StackPanel inputs = new() { Spacing = 14, Margin = new Thickness(0, 14, 0, 0) };
+        Grid.SetRow(inputs, 1);
+        _launcherContent.Children.Add(inputs);
+        inputs.Children.Add(PathField("Binary", _binary));
+        inputs.Children.Add(PathField("Metadata", _metadata));
+        inputs.Children.Add(PathField("Output", _output));
         StackPanel segments = new() { Orientation = Orientation.Horizontal, Spacing = 2 };
         for (int index = 0; index < Targets.Length; index++)
         {
@@ -170,7 +172,7 @@ internal sealed partial class MainWindow : Window
             Child = segments,
         };
         _start = Ui.Button("Start", Start, "primary");
-        _launcherContent.Children.Add(
+        inputs.Children.Add(
             new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -178,13 +180,13 @@ internal sealed partial class MainWindow : Window
                 Children = { track, Ui.Button("Settings", () => ToggleSettings(!_settings.IsVisible)), _start },
             }
         );
-        _launcherContent.Children.Add(_error);
+        inputs.Children.Add(_error);
         return new Border
         {
             Background = Brush.Parse("#05FFFFFF"),
             BorderBrush = Palette.Separator,
             BorderThickness = new Thickness(0, 0, 1, 0),
-            Child = Ui.Scroll(_launcherContent),
+            Child = _launcherContent,
         };
     }
 
@@ -198,14 +200,6 @@ internal sealed partial class MainWindow : Window
         row.Children.Add(select);
         _pickButtons.Add(input, select);
         return Ui.Labeled(label, row);
-    }
-
-    private void UpdateLauncherHeight()
-    {
-        // The table shrinks first; paths and actions retain their exact height. The launcher scrolls below the table minimum.
-        _error.Measure(new Size(607, double.PositiveInfinity));
-        double fixedHeight = 16 + 24 + 3 * 51 + 28 + 4 * 14 + (_error.IsVisible ? _error.DesiredSize.Height + 14 : 0);
-        _picker.Height = Math.Max(150, Math.Min(_picker.PreferredHeight, _root.Bounds.Height - fixedHeight));
     }
 
     private void UpdateInputs()
@@ -246,14 +240,6 @@ internal sealed partial class MainWindow : Window
             {
                 input.Text = path;
                 input.CaretIndex = path.Length;
-                if (input == _binary && _metadata.IsEnabled && string.IsNullOrEmpty(_metadata.Text))
-                {
-                    var parent = Path.GetDirectoryName(path);
-                    _metadata.Text = Directory
-                        .EnumerateDirectories(parent)
-                        .Select(static directory => Path.Combine(directory, "il2cpp_data", "Metadata", "global-metadata.dat"))
-                        .FirstOrDefault(File.Exists);
-                }
             }
         }
         catch (Exception ex)
@@ -265,6 +251,15 @@ internal sealed partial class MainWindow : Window
             _picking = false;
             UpdateInputs();
         }
+    }
+
+    private void FillCompanionInput(TextBox source, TextBox companion)
+    {
+        if (!source.IsEnabled || !companion.IsEnabled || !string.IsNullOrWhiteSpace(companion.Text))
+            return;
+        var found = InputFileLocator.FindCompanion(source.Text, findMetadata: companion == _metadata);
+        if (found is not null)
+            companion.Text = found;
     }
 
     private void Start()
@@ -310,7 +305,6 @@ internal sealed partial class MainWindow : Window
     {
         _error.Text = message;
         _error.IsVisible = message is not null;
-        UpdateLauncherHeight();
     }
 
     private void Select(AnalysisJob job)

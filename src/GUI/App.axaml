@@ -14,9 +14,64 @@
     <SolidColorBrush x:Key="TextControlForegroundFocused">#F0F5F5F7</SolidColorBrush>
     <SolidColorBrush x:Key="TextControlForegroundDisabled">#F0F5F5F7</SolidColorBrush>
     <x:Double x:Key="TextControlPlaceholderOpacity">1</x:Double>
+    <ControlTheme x:Key="AppScrollThumb" TargetType="Thumb">
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Background" Value="#52FFFFFF" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" Margin="2,3" CornerRadius="2" />
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:pointerover">
+        <Setter Property="Background" Value="#85FFFFFF" />
+      </Style>
+      <Style Selector="^:pressed">
+        <Setter Property="Background" Value="#8DBDFF" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="AppScrollPageButton" TargetType="RepeatButton">
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" />
+        </ControlTemplate>
+      </Setter>
+    </ControlTheme>
+    <ControlTheme x:Key="AppVerticalScrollBar" TargetType="ScrollBar">
+      <Setter Property="Width" Value="8" />
+      <Setter Property="MinWidth" Value="8" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Track
+            Minimum="{TemplateBinding Minimum}"
+            Maximum="{TemplateBinding Maximum}"
+            Value="{TemplateBinding Value, Mode=TwoWay}"
+            ViewportSize="{TemplateBinding ViewportSize}"
+            Orientation="{TemplateBinding Orientation}"
+            IsDirectionReversed="True"
+            DeferThumbDrag="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}"
+          >
+            <Track.DecreaseButton>
+              <RepeatButton Name="PART_PageUpButton" Theme="{StaticResource AppScrollPageButton}" Focusable="False" />
+            </Track.DecreaseButton>
+            <Track.IncreaseButton>
+              <RepeatButton Name="PART_PageDownButton" Theme="{StaticResource AppScrollPageButton}" Focusable="False" />
+            </Track.IncreaseButton>
+            <Track.Thumb>
+              <Thumb Theme="{StaticResource AppScrollThumb}" />
+            </Track.Thumb>
+          </Track>
+        </ControlTemplate>
+      </Setter>
+    </ControlTheme>
   </Application.Resources>
   <Application.Styles>
     <FluentTheme />
+    <Style Selector="ScrollViewer.app-scroll /template/ ScrollBar:vertical">
+      <Setter Property="Theme" Value="{StaticResource AppVerticalScrollBar}" />
+    </Style>
     <Style Selector="Window">
       <Setter Property="FontFamily" Value="Segoe UI" />
       <Setter Property="FontSize" Value="13" />

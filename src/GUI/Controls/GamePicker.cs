@@ -10,6 +10,8 @@ namespace Il2CppInspector.GUI.Controls;
 
 internal sealed class GamePicker : Border
 {
+    private const int RowHeight = 26;
+    private static readonly Thickness RowsMargin = new(0, 4, 0, 8);
     private static readonly string[] Titles = ["Game", "Region", "Platform", "Version"];
     private static readonly double[] Widths = [172, 112, 124, 197];
     private readonly StackPanel _columns = new() { Orientation = Orientation.Horizontal };
@@ -22,7 +24,6 @@ internal sealed class GamePicker : Border
     private int _openedFrom;
 
     internal event Action SelectionChanged;
-    internal double PreferredHeight { get; private set; }
     internal GamePluginInputs? Inputs => _path.Count == 4 ? _games.First(g => g.GameId == string.Join('_', _path)).RequiredInputs : null;
 
     internal GamePicker()
@@ -35,7 +36,7 @@ internal sealed class GamePicker : Border
         ClipToBounds = true;
         Grid content = new() { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
         content.Children.Add(_columns);
-        Grid filler = new() { RowDefinitions = new RowDefinitions("26,*") };
+        Grid filler = new() { RowDefinitions = new RowDefinitions($"{RowHeight},*") };
         filler.Children.Add(Header(""));
         Grid.SetRow(_note, 1);
         filler.Children.Add(_note);
@@ -97,18 +98,16 @@ internal sealed class GamePicker : Border
             _columns.Children.Remove(_views[^1].Clip);
             _views.RemoveAt(_views.Count - 1);
         }
-        int maxRows = 0;
         for (int depth = 0; depth < count; depth++)
         {
             string[] values = depth == 0 ? [null, .. Options(depth)] : Options(depth);
-            maxRows = Math.Max(maxRows, values.Length);
             Column column;
             if (depth < _views.Count)
                 column = _views[depth];
             else
             {
-                StackPanel rows = new() { Margin = new Thickness(0, 4, 0, 8) };
-                Grid body = new() { RowDefinitions = new RowDefinitions("26,*") };
+                StackPanel rows = new() { Margin = RowsMargin };
+                Grid body = new() { RowDefinitions = new RowDefinitions($"{RowHeight},*") };
                 body.Children.Add(Header(Titles[depth]));
                 ScrollViewer scroll = Ui.Scroll(rows, chain: false);
                 Grid.SetRow(scroll, 1);
@@ -135,7 +134,6 @@ internal sealed class GamePicker : Border
             for (int index = 0; index < values.Length; index++)
                 column.Rows.Children.Add(Row(depth, values[index]));
         }
-        PreferredHeight = Math.Max(150, maxRows * 26 + 40);
         _openedFrom = Math.Max(1, from);
         _opened = Stopwatch.GetTimestamp();
         if (_views.Count > _openedFrom)
@@ -166,7 +164,7 @@ internal sealed class GamePicker : Border
         {
             FontWeight = FontWeight.Normal,
             Content = content,
-            Height = 26,
+            Height = RowHeight,
             Margin = new Thickness(6, 0),
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(6),
@@ -203,7 +201,7 @@ internal sealed class GamePicker : Border
     private static Border Header(string title) =>
         new()
         {
-            Height = 26,
+            Height = RowHeight,
             Background = Palette.TableHeader,
             BorderThickness = new Thickness(0, 0, 0, 1),
             BorderBrush = Palette.Separator,

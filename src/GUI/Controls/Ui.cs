@@ -58,6 +58,7 @@ internal static class Ui
     internal static ScrollViewer Scroll(Control content, bool chain = true) =>
         new()
         {
+            Classes = { "app-scroll" },
             Content = content,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
