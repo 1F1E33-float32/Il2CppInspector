@@ -1,19 +1,12 @@
 namespace Il2CppInspector.Plugin.LAD
 {
     /// <summary>
-    /// Build constants for 恋与深空 (Love and Deepspace) 6.0.0 Android, from the shipped libil2cpp.so
-    /// (build path /Users/x3mac/260710_release_cn_apk/.../X3Engine) and global-metadata.dat.
+    /// Metadata format shared by the 6.0.0 and 6.5.0 Android X3Engine builds.
+    /// Accessor addresses below refer to the 6.0.0 CN binary.
     /// </summary>
     internal static class LadBuild
     {
-        internal const string GameId = "LAD_CN_Android_6.0.0";
-        internal const int MetadataSize = 0x2491864;
-
-        // Registration function at file offset 0x1C4F910 loads X0 = CodeRegistration, X1 = MetadataRegistration
-        // and X2 = CodeGenOptions (0x7C8BA04); 0x24F1344 stores all three in the metadata cache.
-        internal const ulong RegistrationRva = 0x24F1344;
-        internal const ulong CodeRegistrationRva = 0x994EE08;
-        internal const ulong MetadataRegistrationRva = 0x9C080D8;
+        internal const string GameId = "LAD_xx_Android_x.x.x";
 
         // Build signature from the shipped 0x100-byte header; the runtime loader has no stock sanity check.
         internal const uint SanityEncoded = 0x00144511;
@@ -88,6 +81,8 @@ namespace Il2CppInspector.Plugin.LAD
 
         // Encoded counts, checked to reject other X3Engine builds: (raw ^ key) / 0x28 == images (0x2472398),
         // (raw >> 6) ^ key == assemblies (0x2472408).
+        // MetadataCache::Initialize 0x2472398 / 0x253E468 decodes type count with the same key.
+        internal const uint TypeDefinitionCountKey = 0xA84A0;
         internal const uint ImageCountKey = 0x89768;
         internal const uint AssemblyCountShift = 6;
         internal const uint AssemblyCountKey = 0x161D;

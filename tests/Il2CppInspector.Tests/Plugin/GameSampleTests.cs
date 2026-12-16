@@ -58,9 +58,13 @@ internal static class GameSampleTests
             "GameAssembly.dll",
             "types=61782 methods=534040 fields=247048 params=486914 literals=78712 typeRefs=259373 methodSpecs=655417 usages=294041 attributes=0 Il2CppClass=0x138 Il2CppClass.static_fields=0x38 Il2CppClass.vtable_count=0x18 MethodInfo=0x40 MethodInfo.flags=0x32 Il2CppCodeRegistration=0x1 Il2CppMetadataRegistration=0x1"
         ),
-        ["LAD_CN_Android_6.0.0"] = (
+        // 0x2472398 / 0x253E468 retain keyed metadata; 0x253E0B0 / 0x25AF024 introduce compact classes / methods.
+        ["LAD_xx_Android_x.x.x"] = (
             "libil2cpp.so",
-            "types=45515 methods=314124 fields=179776 params=402106 literals=62223 typeRefs=125923 methodSpecs=112354 usages=225701 attributes=0 Il2CppClass=0x320 Il2CppClass.static_fields=0xB0 Il2CppClass.vtable_count=0x10E MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80"
+            """
+            types=45515 methods=314124 fields=179776 params=402106 literals=62223 typeRefs=125923 methodSpecs=112354 usages=225701 attributes=0 Il2CppClass=0x320 Il2CppClass.static_fields=0xB0 Il2CppClass.vtable_count=0x10E MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80
+            types=46211 methods=320143 fields=183872 params=412292 literals=63598 typeRefs=127973 methodSpecs=114526 usages=231051 attributes=0 Il2CppClass=0x2B8 Il2CppClass.static_fields=0x80 Il2CppClass.vtable_count=none MethodInfo=0x40 MethodInfo.flags=none Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80
+            """
         ),
         ["LimbusCompany_OS_Windows_1.119.1"] = (
             "GameAssembly.dll",

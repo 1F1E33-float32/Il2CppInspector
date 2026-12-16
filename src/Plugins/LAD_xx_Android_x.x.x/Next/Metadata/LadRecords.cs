@@ -1,4 +1,4 @@
-// 恋与深空 6.0.0 Android metadata records (Unity 2019.4.34f1 fork "X3Engine").
+// 恋与深空 6.0.0 / 6.5.0 Android metadata records (Unity 2019.4.34f1 fork "X3Engine").
 // Plain 0x58-byte type definitions are built at 0x2471EF0; keyed 0x20-byte methods at 0x2473C48.
 // Field defaults are plaintext (0x2473870), parameter defaults are XOR 0x1C13 (0x2473988).
 using System.Buffers.Binary;

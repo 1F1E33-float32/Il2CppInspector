@@ -62,7 +62,7 @@
     <Project Path="src/Plugins/HYG_OS_Windows_1.0.0/Il2CppInspector.Plugin.HYG_OS_Windows_1.0.0.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/LAD/">
-    <Project Path="src/Plugins/LAD_CN_Android_6.0.0/Il2CppInspector.Plugin.LAD_CN_Android_6.0.0.csproj" />
+    <Project Path="src/Plugins/LAD_xx_Android_x.x.x/Il2CppInspector.Plugin.LAD_xx_Android_x.x.x.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/LimbusCompany/">
     <Project Path="src/Plugins/LimbusCompany_OS_Windows_1.119.1/Il2CppInspector.Plugin.LimbusCompany_OS_Windows_1.119.1.csproj" />

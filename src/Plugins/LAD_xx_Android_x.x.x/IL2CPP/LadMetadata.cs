@@ -9,7 +9,7 @@ using Il2CppInspector.Reflection;
 namespace Il2CppInspector.Plugin.LAD
 {
     /// <summary>
-    /// Metadata adapter for 恋与深空 6.0.0 Android (X3Engine fork of Unity 2019.4.34f1 / metadata v24).
+    /// Metadata adapter for 恋与深空 Android (X3Engine fork of Unity 2019.4.34f1 / metadata v24).
     ///
     /// The 0x100-byte header is permuted: tables are reordered, section offsets are XORed with per-slot keys
     /// and sizes/counts use arithmetic wrappers (loader at 0x2472398). Table extents come from the sorted
@@ -20,7 +20,9 @@ namespace Il2CppInspector.Plugin.LAD
         internal readonly Metadata Metadata;
         private readonly byte[] data;
         private readonly int stringDataOffset;
+        private readonly int stringDataSize;
         private readonly int defaultValueDataOffset;
+        private readonly int defaultValueDataSize;
         private readonly List<MetadataUsage> usages = [];
         private Il2CppBinary binary;
 
@@ -29,21 +31,24 @@ namespace Il2CppInspector.Plugin.LAD
         {
             data = metadata;
             Metadata = Metadata.CreateForPlugin(metadata, this, MetadataVersions.V290, status);
-            status?.Invoke(this, "Decoding LAD_CN_Android_6.0.0 metadata in C#");
+            status?.Invoke(this, $"Decoding {plugin.GameId} metadata in C#");
 
             // 0x24732D4 and 0x2489CB8 use the stock v29 attribute and default-value blobs.
-            ValidateHeader();
             stringDataOffset = SectionOffset(LadBuild.SlotStrings);
+            stringDataSize = SectionSize(LadBuild.SlotStrings);
             defaultValueDataOffset = SectionOffset(LadBuild.SlotDefaultValueData);
+            defaultValueDataSize = SectionSize(LadBuild.SlotDefaultValueData);
             ReadMetadata();
         }
 
-        private uint Raw(int slot) => LadRecords.U32(data, slot);
+        private int SectionOffset(int slot) => SectionOffset(data, slot);
 
-        private int SectionOffset(int slot)
+        private int SectionSize(int slot) => SectionSize(data, slot);
+
+        private static int SectionOffset(byte[] data, int slot)
         {
             if (slot == LadBuild.SlotExportedTypes)
-                return checked((int)Raw(slot) + LadBuild.ExportedTypesOffsetAddend);
+                return checked((int)LadRecords.U32(data, slot) + LadBuild.ExportedTypesOffsetAddend);
             var key = slot switch
             {
                 LadBuild.SlotDefaultValueData => LadBuild.KeyDefaultValueData,
@@ -77,31 +82,42 @@ namespace Il2CppInspector.Plugin.LAD
                 LadBuild.SlotWindowsRuntimeTypes => LadBuild.KeyWindowsRuntimeTypes,
                 _ => throw new InvalidDataException($"LAD metadata slot 0x{slot:X} has no key."),
             };
-            return unchecked((int)(Raw(slot) ^ key));
+            return unchecked((int)(LadRecords.U32(data, slot) ^ key));
         }
 
-        private void ValidateHeader()
+        internal static uint ValidateHeader(byte[] data)
         {
-            if (data.Length != LadBuild.MetadataSize)
-                throw new InvalidDataException($"LAD metadata size mismatch: 0x{data.Length:X}.");
-            if (Raw(0) != LadBuild.SanityEncoded)
+            if (data.Length < 0x100)
+                throw new InvalidDataException("LAD metadata header is truncated; expected at least 0x100 bytes.");
+            if (LadRecords.U32(data, 0) != LadBuild.SanityEncoded)
                 throw new InvalidDataException("LAD metadata sanity check failed.");
 
-            if (Raw(4) != LadBuild.VersionEncoded)
+            if (LadRecords.U32(data, 4) != LadBuild.VersionEncoded)
                 throw new InvalidDataException("LAD metadata version check failed.");
 
             // Image/assembly counts go through arithmetic wrappers in the loader (0x2472398/0x2472408).
-            var imageCount = (int)((Raw(LadBuild.SlotImages + 4) ^ LadBuild.ImageCountKey) / 0x28);
-            var assemblyCount = (int)((Raw(LadBuild.SlotAssemblies + 4) >> (int)LadBuild.AssemblyCountShift) ^ LadBuild.AssemblyCountKey);
-            if (imageCount != 154 || assemblyCount != 154)
-                throw new NotSupportedException("This X3Engine build is not the supported 恋与深空 6.0.0 layout; keys vary per build.");
+            var typeCount = (LadRecords.U32(data, LadBuild.SlotTypeDefinitions + 4) ^ LadBuild.TypeDefinitionCountKey) / 0x58;
+            var imageCount = (int)((LadRecords.U32(data, LadBuild.SlotImages + 4) ^ LadBuild.ImageCountKey) / 0x28);
+            var assemblyCount = (int)(
+                (LadRecords.U32(data, LadBuild.SlotAssemblies + 4) >> (int)LadBuild.AssemblyCountShift) ^ LadBuild.AssemblyCountKey
+            );
 
             foreach (var slot in Slots)
             {
-                var offset = SectionOffset(slot);
+                var offset = SectionOffset(data, slot);
                 if (offset < 0x100 || offset > data.Length)
                     throw new InvalidDataException($"LAD metadata table at slot 0x{slot:X} is outside the file.");
             }
+            if (
+                imageCount <= 0
+                || imageCount != SectionSize(data, LadBuild.SlotImages) / 0x28
+                || assemblyCount <= 0
+                || assemblyCount != SectionSize(data, LadBuild.SlotAssemblies) / 0x40
+                || typeCount != SectionSize(data, LadBuild.SlotTypeDefinitions) / 0x58
+            )
+                throw new InvalidDataException("LAD encoded table counts do not match the decoded section lengths.");
+
+            return typeCount;
         }
 
         private static readonly int[] Slots =
@@ -139,13 +155,13 @@ namespace Il2CppInspector.Plugin.LAD
         ];
 
         // The decoded neighboring offsets delimit each table, including constraints and attributes.
-        private int SectionSize(int slot)
+        private static int SectionSize(byte[] data, int slot)
         {
-            var offset = SectionOffset(slot);
+            var offset = SectionOffset(data, slot);
             var end = data.Length;
             foreach (var other in Slots)
             {
-                var otherOffset = SectionOffset(other);
+                var otherOffset = SectionOffset(data, other);
                 if (otherOffset > offset && otherOffset < end)
                     end = otherOffset;
             }
@@ -222,11 +238,11 @@ namespace Il2CppInspector.Plugin.LAD
             var indexOffset = SectionOffset(LadBuild.SlotStringLiteralIndex);
             var dataOffset = SectionOffset(LadBuild.SlotStringLiteralData);
             var count = SectionSize(LadBuild.SlotStringLiteralIndex) / 8;
-            if (dataOffset + (long)SectionSize(LadBuild.SlotStringLiteralData) > data.Length)
+            var blobSize = SectionSize(LadBuild.SlotStringLiteralData);
+            if (dataOffset + (long)blobSize > data.Length)
                 throw new InvalidDataException("LAD string literal data is outside the input.");
 
             var literals = new string[count];
-            var blobSize = SectionSize(LadBuild.SlotStringLiteralData);
             for (var i = 0; i < count; i++)
             {
                 // Plain XOR: literal pairs have no -1 sentinels.
@@ -277,11 +293,10 @@ namespace Il2CppInspector.Plugin.LAD
         {
             if (index == -1)
                 return "";
-            var size = SectionSize(LadBuild.SlotStrings);
-            if ((uint)index >= size)
+            if ((uint)index >= stringDataSize)
                 throw new InvalidDataException("LAD string index is outside the string heap.");
             var start = stringDataOffset + index;
-            var end = Array.IndexOf(data, (byte)0, start, size - index);
+            var end = Array.IndexOf(data, (byte)0, start, stringDataSize - index);
             if (end < 0)
                 throw new InvalidDataException("LAD string has no terminator in the string heap.");
             return Encoding.UTF8.GetString(data, start, end - start);
@@ -331,7 +346,7 @@ namespace Il2CppInspector.Plugin.LAD
 
         public override int AttributeDataOffset => SectionOffset(LadBuild.SlotAttributeData);
 
-        public override int VTableSlotSize => 16; // 0x2471EF0 allocates 0x120 + 0x10 * vtableCount.
+        public override int VTableSlotSize => 16; // 0x2471EF0 / 0x253E0B0 allocate 16 bytes per slot.
 
         // Definitions retain the stock size records; no initialized generic layout cache is shipped.
         public override Il2CppTypeDefinitionSizes LayoutSizes(int group) => binary.TypeDefinitionSizes[group];
@@ -371,7 +386,7 @@ namespace Il2CppInspector.Plugin.LAD
             if (dataIndex == -1)
                 return (0, null);
 
-            if ((uint)typeIndex >= il2CppBinary.TypeReferences.Length || (uint)dataIndex >= SectionSize(LadBuild.SlotDefaultValueData))
+            if ((uint)typeIndex >= il2CppBinary.TypeReferences.Length || (uint)dataIndex >= defaultValueDataSize)
                 throw new InvalidDataException("LAD default value contains an invalid type or data index.");
 
             var offset = checked(defaultValueDataOffset + dataIndex);
@@ -404,7 +419,7 @@ namespace Il2CppInspector.Plugin.LAD
             offset = checked((int)Metadata.Position);
             if (length == -1)
                 return null;
-            var end = defaultValueDataOffset + SectionSize(LadBuild.SlotDefaultValueData);
+            var end = defaultValueDataOffset + defaultValueDataSize;
             if (length < 0 || offset + (long)length > end)
                 throw new InvalidDataException("LAD default string is outside the default-value blob.");
             return Encoding.UTF8.GetString(data, offset, length);
