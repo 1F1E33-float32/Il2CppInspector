@@ -44,7 +44,6 @@
     <Project Path="src/Plugins/Cy_JP_Windows_x.x.x/Il2CppInspector.Plugin.Cy_JP_Windows_x.x.x.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/Endfield/">
-    <Project Path="src/Plugins/Endfield_CN_Android_x.x.x/Il2CppInspector.Plugin.Endfield_CN_Android_x.x.x.csproj" />
     <Project Path="src/Plugins/Endfield_CN_Windows_1.6.3/Il2CppInspector.Plugin.Endfield_CN_Windows_1.6.3.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/Generic/">
@@ -67,6 +66,9 @@
   </Folder>
   <Folder Name="/src/Plugins/LimbusCompany/">
     <Project Path="src/Plugins/LimbusCompany_OS_Windows_1.119.1/Il2CppInspector.Plugin.LimbusCompany_OS_Windows_1.119.1.csproj" />
+  </Folder>
+  <Folder Name="/src/Plugins/LostSword/">
+    <Project Path="src/Plugins/LostSword_OS_Android_x.x.x/Il2CppInspector.Plugin.LostSword_OS_Android_x.x.x.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/NSH/">
     <Project Path="src/Plugins/NSH_OS_Windows_20260731072817UTC/Il2CppInspector.Plugin.NSH_OS_Windows_20260731072817UTC.csproj" />

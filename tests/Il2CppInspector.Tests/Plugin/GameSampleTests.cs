@@ -35,7 +35,6 @@ internal static class GameSampleTests
             types=56835 methods=354090 fields=275499 params=321902 literals=52815 typeRefs=143677 methodSpecs=257389 usages=219795 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x12A MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x80
             """
         ),
-        ["Endfield_CN_Android_x.x.x"] = ("libil2cpp.so", null),
         ["Endfield_CN_Windows_1.6.3"] = (
             "GameAssembly.dll",
             "types=91478 methods=574771 fields=323675 params=789641 literals=52412 typeRefs=251351 methodSpecs=665889 usages=312697 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x126 MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x78 Il2CppMetadataRegistration=0x80"
@@ -66,6 +65,14 @@ internal static class GameSampleTests
         ["LimbusCompany_OS_Windows_1.119.1"] = (
             "GameAssembly.dll",
             "types=52822 methods=331647 fields=218052 params=387213 literals=39569 typeRefs=126900 methodSpecs=372767 usages=147606 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x12A MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x80"
+        ),
+        // MetadataLoader::LoadMetadataFile 0x24034D0 / 0x28A730C retains stock records after descriptor normalization.
+        ["LostSword_OS_Android_x.x.x"] = (
+            "libil2cpp.so",
+            """
+            types=16580 methods=121689 fields=81905 params=112176 literals=37409 typeRefs=44397 methodSpecs=177031 usages=81793 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x12A MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x80
+            types=17798 methods=134000 fields=93350 params=121578 literals=44470 typeRefs=47616 methodSpecs=206130 usages=92810 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x12A MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x80
+            """
         ),
         ["NSH_OS_Windows_20260731072817UTC"] = (
             "GameAssembly.dll",
@@ -137,6 +144,7 @@ internal static class GameSampleTests
         );
         var model = new TypeModel(package);
         var app = new AppModel(model, false).Build(plugin.DefaultUnityVersion);
+        Common.Outputs.PythonScriptTests.Run(app);
         var objectHeaderSize = package.BinaryImage.Bits / 8 * 2;
         var invalidValueLayouts = model
             .TypesByDefinitionIndex.Where(t => t.IsValueType && !t.ContainsGenericParameters && t.Sizes.InstanceSize < objectHeaderSize)

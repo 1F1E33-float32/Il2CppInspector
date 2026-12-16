@@ -203,7 +203,7 @@ Options:
   -t, --target <t>          Output target: IDA, BinaryNinja, Ghidra, Debug, RecoverIL
                             Repeat to combine IDA, BinaryNinja, Ghidra and Debug
                             RecoverIL is mutually exclusive with other targets (WebAssembly)
-                            IDA also writes an _t.py script for idat (tqdm, q, resume)
+                            IDA also writes an _t.py script for idat (tqdm, q, resume, auto-analysis)
                             --script-target remains an alias
                             Debug: PE -> PDB (x64); ELF/Mach-O -> DWARF
                             DWARF supports little-endian x86/x64/ARM/ARM64 images
@@ -211,7 +211,8 @@ Options:
       --startup-metadata <f> Plugin startup metadata (auto-detected beside metadata)
                             Unused input files are ignored according to the plugin
       --game <id>           Game plugin: NAME_REGION_PLATFORM_VERSION
-                            e.g. Endfield_CN_Android_x.x.x, NSH_OS_Windows_20260731072817UTC
+                            e.g. LostSword_OS_Android_x.x.x, NSH_OS_Windows_20260731072817UTC
+                            LostSword_OS_Android_x.x.x accepts encrypted or decrypted metadata
                             LimbusCompany_OS_Windows_1.119.1 accepts encrypted metadata
                             ABC_CN_Windows_0.75.2, HYG_CN_Windows_1.0.0 and HYG_OS_Windows_1.0.0 accept MHY v1 metadata
                             Auto-detect when omitted
