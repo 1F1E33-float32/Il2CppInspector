@@ -68,6 +68,7 @@ namespace Il2CppInspector.Outputs
             {
                 var terminalOutput = Path.Combine(Path.GetDirectoryName(outputFile), Path.GetFileNameWithoutExtension(outputFile) + "_t.py");
                 File.WriteAllText(terminalOutput, renderScript(terminalOutput, terminal: true));
+                File.Delete(Path.ChangeExtension(terminalOutput, ".progress.json"));
             }
 
             string renderScript(string filename, bool terminal)

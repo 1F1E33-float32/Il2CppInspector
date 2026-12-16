@@ -63,8 +63,13 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
             if mapped == ida_idaapi.BADADDR:
                 raise ValueError("WebAssembly code offset is not mapped in the IDA database")
             return mapped
-        linear = ida_segment.get_segm_by_name("linmem")
-        if linear is None or address >= linear.end_ea - linear.start_ea:
+        start = ida_segment.get_segment_ea_by_name("linmem")
+        linear = ida_segment.segment_info_t()
+        if (
+            start == ida_idaapi.BADADDR
+            or not ida_segment.get_segment_info(linear, start)
+            or address >= linear.end_ea - linear.start_ea
+        ):
             raise ValueError("WebAssembly linear-memory address is not mapped in IDA's linmem segment")
         return linear.start_ea + address
 

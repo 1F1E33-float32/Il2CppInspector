@@ -4,6 +4,8 @@ import itertools
 import io
 import json
 import os
+import shutil
+import sys
 from pathlib import Path
 import tempfile
 import time
@@ -107,13 +109,28 @@ class ProgressBar:
 
 
 def terminal_classes(**globals):
-    namespace = target_classes("IDA", **globals)
-    tree = ast.parse((SCRIPTS / "IDA_terminal.py").read_text())
-    tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
-    namespace.update(time=time, tqdm=ProgressBar, Path=Path, json=json, os=os,
-                     contextlib=contextlib, traceback=traceback,
-                     print=lambda *args, **kwargs: None)
+    tree = ast.parse((SCRIPTS / "IDA_terminal.py").read_text(encoding="utf-8"))
+    stages = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                  and any(isinstance(target, ast.Name) and target.id == "STAGES" for target in node.targets))
+    tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                 or isinstance(node, ast.Assign) and not any(isinstance(target, ast.Name) and target.id == "exit_code" for target in node.targets)]
+    namespace = target_classes("IDA")
+    namespace.update(time=time, sys=sys, shutil=shutil, Path=Path, json=json, os=os,
+                     tqdm=ProgressBar, contextlib=contextlib, traceback=traceback,
+                     ida_auto=Mock(), ida_ida=Mock(),
+                     ida_segment=Mock(spec=["segment_info_t", "get_segment_info", "get_first_segment_ea",
+                                            "get_next_segment_ea", "get_segment_name"]),
+                     ida_loader=Mock(), print=lambda *args, **kwargs: None)
+    namespace.update(globals)
+    for index, (name, _) in enumerate(ast.literal_eval(stages), 1):
+        setattr(namespace["ida_auto"], name, index)
     exec(compile(tree, "IDA_terminal.py", "exec"), namespace)
+    return namespace
+
+
+def analysis_module(**globals):
+    namespace = terminal_classes(**globals)
+    namespace.pop("print")
     return namespace
 
 
@@ -121,7 +138,9 @@ class ScriptResourcesTests(unittest.TestCase):
     def test_wasm_ida_addresses_and_exact_function_boundaries(self):
         loader, segments = Mock(), Mock()
         loader.get_fileregion_ea.side_effect = lambda offset: 0x8000 + offset
-        segments.get_segm_by_name.return_value = types.SimpleNamespace(start_ea=0x20000, end_ea=0x30000)
+        segments.get_segment_ea_by_name.return_value = 0x20000
+        segments.segment_info_t.return_value = types.SimpleNamespace(start_ea=0x20000, end_ea=0x30000)
+        segments.get_segment_info.return_value = True
         ns = target_classes("IDA", ida_loader=loader, ida_segment=segments)
         backend = ns["IDADisassemblerInterface"](Mock())
         backend.function_boundaries_only = True
@@ -142,7 +161,7 @@ class ScriptResourcesTests(unittest.TestCase):
             context.from_hex("0x100000100")
         with self.assertRaisesRegex(ValueError, "linear-memory"):
             context.from_hex("0x10000")
-        segments.get_segm_by_name.return_value = None
+        segments.get_segment_ea_by_name.return_value = BADADDR
         with self.assertRaisesRegex(ValueError, "linmem"):
             context.from_hex("0x400")
 
@@ -222,12 +241,12 @@ class ScriptResourcesTests(unittest.TestCase):
     def test_terminal_q_consumes_extended_keys_and_raises_without_enter(self):
         ns = terminal_classes()
         status = ns["TerminalStatusHandler"](io.StringIO())
-        status.keys = Mock()
-        status.keys.kbhit.side_effect = [True, True]
-        status.keys.getwch.side_effect = [chr(224), "K", "Q"]
+        status.keys.console = Mock()
+        status.keys.console.kbhit.side_effect = [True, True]
+        status.keys.console.getwch.side_effect = [chr(224), "K", "Q"]
         with self.assertRaises(ns["ImportCancelled"]):
             status.check_cancelled()
-        self.assertEqual(status.keys.getwch.call_count, 3)
+        self.assertEqual(status.keys.console.getwch.call_count, 3)
 
     def test_terminal_checkpoint_saves_database_before_json_and_resumes_directly(self):
         auto = Mock(spec=["enable_auto"])
@@ -359,6 +378,7 @@ class ScriptResourcesTests(unittest.TestCase):
                     events.append("save")
                     return saved
                 ns["_save_checkpoint"] = save
+                ns["run_analysis"] = Mock(side_effect=AssertionError("Analysis must not run after a partial import"))
                 stdout, stderr = sys.stdout, sys.stderr
                 def exit_ida(code):
                     self.assertIs(sys.stdout, stdout)
@@ -377,10 +397,160 @@ class ScriptResourcesTests(unittest.TestCase):
                     ("set_function_comment", (0x1000, "Method()")),
                     ("add_function_to_group", (0x1000, "Assembly/Type")),
                 ])
+                ns["run_analysis"].assert_not_called()
                 if saved:
                     ns["ida_pro"].qexit.assert_called_once_with(0)
                 else:
                     ns["ida_pro"].qexit.assert_not_called()
+
+    def test_analysis_completion_pause_and_error_restore_auto_and_filter_before_every_step(self):
+        for outcome in ("done", "paused", "error"):
+            for enabled in (False, True):
+                with self.subTest(outcome=outcome, enabled=enabled):
+                    ns = analysis_module()
+                    auto = ns["ida_auto"]
+                    auto.enable_auto.return_value = enabled
+                    events = []
+                    auto.auto_make_step.side_effect = lambda *args: events.append("step") or len(events) < 6
+                    ns["excluded_ranges"] = Mock(return_value=[(0x1000, 0x1100)])
+                    ns["filter_queues"] = lambda ranges: events.append(("filter", ranges))
+                    progress = Mock()
+                    ns["AnalysisProgress"] = Mock(return_value=progress)
+                    ns["time"] = Mock()
+                    ns["time"].monotonic.side_effect = itertools.count()
+                    check = Mock()
+                    if outcome == "paused":
+                        check.side_effect = [None, ns["ImportCancelled"]()]
+                    elif outcome == "error":
+                        auto.auto_make_step.side_effect = RuntimeError("analysis failed")
+                    out = io.StringIO()
+                    self.assertEqual(ns["run_analysis"](out, check), (outcome, int(outcome == "error")))
+                    self.assertEqual(auto.enable_auto.call_args_list, [call(True), call(enabled)])
+                    ns["excluded_ranges"].assert_called_once_with({".upx0", ".tvm0"}, out)
+                    progress.close.assert_called_once_with(outcome, 2 if outcome == "done" else int(outcome == "paused"))
+                    if outcome == "done":
+                        self.assertEqual(events, [("filter", [(0x1000, 0x1100)]), "step"] * 3)
+                    if outcome == "error":
+                        self.assertIn("analysis failed", out.getvalue())
+
+    def test_analysis_filter_preserves_signature_queue_and_matches_exact_section_names(self):
+        ns = analysis_module()
+        segments = ns["ida_segment"]
+        first = types.SimpleNamespace(start_ea=0, end_ea=0x100)
+        segments.segment_info_t.return_value = first
+        segments.get_first_segment_ea.return_value = 0
+        segments.get_next_segment_ea.side_effect = [0x2000, BADADDR]
+        segments.get_segment_name.side_effect = [".upx0", ".TVM0"]
+        segments.get_segment_info.return_value = True
+        out = io.StringIO()
+        ranges = ns["excluded_ranges"]({".upx0", ".tvm0"}, out)
+        self.assertEqual(ranges, [(0, 0x100)])
+        segments.get_segment_info.assert_called_once_with(first, 0)
+        self.assertEqual(segments.get_next_segment_ea.call_args_list, [call(0), call(0x2000)])
+        self.assertIn("Section not found (exact name required): .tvm0", out.getvalue())
+        ns["filter_queues"](ranges)
+        auto = ns["ida_auto"]
+        self.assertEqual(auto.auto_unmark.call_args_list,
+                         [call(0, 0x100, kind) for kind in ns["BY_TYPE"] if kind != auto.AU_CHLB])
+
+    def test_analysis_exclusions_handle_empty_database(self):
+        ns = analysis_module()
+        segments = ns["ida_segment"]
+        segments.get_first_segment_ea.return_value = BADADDR
+        self.assertEqual(ns["excluded_ranges"]({".upx0"}, io.StringIO()), [])
+        segments.get_segment_name.assert_not_called()
+        segments.get_segment_info.assert_not_called()
+        segments.get_next_segment_ea.assert_not_called()
+
+    def test_analysis_address_rejects_unmapped_and_invalid_addresses(self):
+        ns = analysis_module()
+        segments, auto = ns["ida_segment"], ns["ida_auto"]
+        display = types.SimpleNamespace(type=auto.AU_CODE, ea=0x1000)
+        segments.get_segment_info.return_value = False
+        self.assertIsNone(ns["analysis_ea"](display))
+        segments.get_segment_info.assert_called_once_with(segments.segment_info_t.return_value, 0x1000)
+        segments.get_segment_info.reset_mock()
+        for display.ea in (-1, BADADDR):
+            self.assertIsNone(ns["analysis_ea"](display))
+        segments.get_segment_info.assert_not_called()
+
+    def test_analysis_progress_uses_linear_addresses_and_excludes_signature_indexes(self):
+        ns = analysis_module()
+        ida, auto, segments = ns["ida_ida"], ns["ida_auto"], ns["ida_segment"]
+        base = 0x140000000
+        ida.inf_get_min_ea.return_value = base
+        ida.inf_get_max_ea.return_value = base + 0x1000
+        segments.segment_info_t.return_value = types.SimpleNamespace(start_ea=base, end_ea=base + 0x1000)
+        segments.get_segment_info.return_value = True
+        progress = ns["AnalysisProgress"](io.StringIO())
+        display = types.SimpleNamespace(type=auto.AU_USED, ea=base + 0x800)
+        progress.refresh(display, 1)
+        self.assertEqual((progress.ea, progress.address_bar.n), (base + 0x800, 0x800))
+        display.ea = base + 0x100
+        progress.refresh(display, 2)
+        self.assertEqual(progress.address_bar.n, 0x100)
+        segments.get_segment_info.reset_mock()
+        display.type, display.ea = auto.AU_CHLB, 0
+        progress.refresh(display, 3)
+        self.assertIsNone(progress.ea)
+        self.assertEqual(progress.address_bar.n, 0)
+        segments.get_segment_info.assert_not_called()
+        progress.close("paused", 3)
+        self.assertLess(progress.stage_bar.n, ns["N"])
+        progress.close("done", 3)
+        self.assertEqual(progress.stage_bar.n, ns["N"])
+
+    def test_terminal_analysis_runs_after_import_cleanup_and_before_save_including_resume(self):
+        for outcome in ("done", "paused", "error", "setup-error", "setup-paused"):
+            for resume in (False, True):
+                with self.subTest(outcome=outcome, resume=resume), tempfile.TemporaryDirectory() as directory:
+                    events = []
+                    out = io.StringIO()
+                    segment = Mock()
+                    segment.get_segm_qty.return_value = 1
+                    ns = terminal_classes(ida_segment=segment, ida_pro=Mock())
+                    ns["__file__"] = str(Path(directory) / "il2cpp_t.py")
+                    Path(directory, "%JSON_METADATA_RELATIVE_PATH%").write_text(json.dumps({"addressMap": metadata()}))
+                    backend = Backend(False, False)
+                    counter = ns["CountingStatusHandler"]()
+                    ns["CountingScriptContext"](backend, counter).process_metadata(metadata())
+                    completed_stage = len(counter.plan)
+                    status = ns["TerminalStatusHandler"](out)
+                    status.keys = None
+                    backend.get_script_directory = lambda: directory
+                    backend.on_start = lambda: events.append("start")
+                    backend.on_finish = lambda: events.append("finish")
+                    shutdown = status.shutdown
+                    def close_import():
+                        shutdown()
+                        events.append("progress-closed")
+                    status.shutdown = close_import
+                    def analyze(stream, check):
+                        self.assertIs(stream, out)
+                        self.assertEqual(check, status.check_cancelled)
+                        self.assertEqual(events, ["start", "finish", "progress-closed"])
+                        self.assertEqual((status.stage, status.index), (completed_stage, 0))
+                        if resume:
+                            self.assertEqual(backend.calls, [])
+                        else:
+                            self.assertTrue(backend.calls)
+                        events.append("analysis")
+                        if outcome == "setup-paused":
+                            raise KeyboardInterrupt()
+                        if outcome == "setup-error":
+                            raise RuntimeError("analysis setup failed")
+                        return outcome, int(outcome == "error")
+                    def save(*args):
+                        self.assertEqual(events[-1], "analysis")
+                        events.append("save")
+                        self.assertEqual((status.stage, status.index), (completed_stage, 0))
+                        return True
+                    ns.update(_pick_stream=lambda: out, TerminalStatusHandler=lambda out: status,
+                              TerminalDisassemblerInterface=lambda status: backend,
+                              _load_checkpoint=lambda *args: (completed_stage, 0) if resume else None,
+                              run_analysis=analyze, _save_checkpoint=save)
+                    self.assertEqual(ns["run_terminal"](), int(outcome in ("error", "setup-error")))
+                    self.assertEqual(events, ["start", "finish", "progress-closed", "analysis", "save"])
 
     def test_terminal_empty_database_is_rejected_before_import_or_save(self):
         segment = Mock()
