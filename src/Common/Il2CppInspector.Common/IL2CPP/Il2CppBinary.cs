@@ -581,6 +581,16 @@ namespace Il2CppInspector
                     );
             foreach (var tableEntry in genericMethodTable)
             {
+                if (
+                    (uint)tableEntry.GenericMethodIndex >= MethodSpecs.Length
+                    || tableEntry.Indices.MethodIndex < -1
+                    || tableEntry.Indices.MethodIndex >= genericMethodPointers.Length
+                    || tableEntry.Indices.InvokerIndex < -1
+                    || tableEntry.Indices.InvokerIndex >= MethodInvokePointers.Length
+                )
+                    throw new InvalidDataException(
+                        "Il2CppGenericMethodFunctionsDefinitions contains an invalid method specification, pointer or invoker index."
+                    );
                 if (tableEntry.Indices.MethodIndex >= 0)
                     GenericMethodPointers.Add(MethodSpecs[tableEntry.GenericMethodIndex], genericMethodPointers[tableEntry.Indices.MethodIndex]);
                 GenericMethodInvokerIndices.Add(MethodSpecs[tableEntry.GenericMethodIndex], tableEntry.Indices.InvokerIndex);
