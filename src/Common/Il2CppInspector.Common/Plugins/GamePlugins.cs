@@ -1,14 +1,15 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
-using McMaster.NETCore.Plugins;
 
 namespace Il2CppInspector.Plugins
 {
     public static class GamePlugins
     {
         private static readonly Lazy<IReadOnlyList<GamePlugin>> plugins = new(Discover);
-        private static readonly List<PluginLoader> loaders = [];
+        private static readonly StringComparer pathComparer =
+            OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        private static string[] managedProbeDirectories = [];
         public static IReadOnlyList<GamePlugin> Installed => plugins.Value;
 
         public static GamePlugin Get(string gameId)
@@ -76,40 +77,70 @@ namespace Il2CppInspector.Plugins
 
         private static IReadOnlyList<GamePlugin> Discover()
         {
-            AssemblyLoadContext.Default.ResolvingUnmanagedDll += ResolveNativeLibrary;
+            var context = AssemblyLoadContext.GetLoadContext(typeof(GamePlugin).Assembly) ?? AssemblyLoadContext.Default;
+            var probeDirectories = new List<string>();
+            var probeSet = new HashSet<string>(pathComparer);
+            void AddProbeDirectory(string directory)
+            {
+                if (string.IsNullOrEmpty(directory))
+                    return;
+                var normalized = NormalizeDirectory(directory);
+                if (probeSet.Add(normalized))
+                    probeDirectories.Add(normalized);
+            }
+
+            var assemblyDirectory = Path.GetDirectoryName(typeof(GamePlugin).Assembly.Location);
+            AddProbeDirectory(Path.Combine(AppContext.BaseDirectory, "plugins"));
+            AddProbeDirectory(AppContext.BaseDirectory);
+            if (!string.IsNullOrEmpty(assemblyDirectory))
+            {
+                AddProbeDirectory(Path.Combine(assemblyDirectory, "plugins"));
+                AddProbeDirectory(assemblyDirectory);
+            }
+
+            Volatile.Write(ref managedProbeDirectories, [.. probeDirectories]);
+            context.Resolving += ResolveManagedAssembly;
+            context.ResolvingUnmanagedDll += ResolveNativeLibrary;
+            if (context != AssemblyLoadContext.Default)
+                AssemblyLoadContext.Default.ResolvingUnmanagedDll += ResolveNativeLibrary;
+
             var assemblies = new HashSet<Assembly>(
-                AppDomain
-                    .CurrentDomain.GetAssemblies()
-                    .Where(a => !a.IsDynamic && a.GetName().Name.StartsWith("Il2CppInspector.Plugin.", StringComparison.Ordinal))
+                context.Assemblies.Where(a =>
+                    !a.IsDynamic && a.GetName().Name?.StartsWith("Il2CppInspector.Plugin.", StringComparison.Ordinal) == true
+                )
             );
-            foreach (var directory in new[] { AppContext.BaseDirectory, Path.Combine(AppContext.BaseDirectory, "plugins") })
+
+            List<(string Directory, SearchOption Search)> locations = [(AppContext.BaseDirectory, SearchOption.TopDirectoryOnly)];
+            if (
+                !string.IsNullOrEmpty(assemblyDirectory)
+                && !pathComparer.Equals(NormalizeDirectory(assemblyDirectory), NormalizeDirectory(AppContext.BaseDirectory))
+            )
+            {
+                locations.Add((assemblyDirectory, SearchOption.TopDirectoryOnly));
+            }
+            locations.Add((Path.Combine(AppContext.BaseDirectory, "plugins"), SearchOption.AllDirectories));
+
+            foreach (var (directory, search) in locations)
             {
                 if (!Directory.Exists(directory))
-                {
                     continue;
-                }
 
-                var search = directory == AppContext.BaseDirectory ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories;
                 foreach (
                     var path in Directory.EnumerateFiles(directory, "Il2CppInspector.Plugin.*.dll", search).OrderBy(p => p, StringComparer.Ordinal)
                 )
                 {
-                    var name = AssemblyName.GetAssemblyName(path);
-                    var assembly = assemblies.FirstOrDefault(a => AssemblyName.ReferenceMatchesDefinition(a.GetName(), name));
-                    if (assembly == null)
-                    {
-                        var loader = PluginLoader.CreateFromAssemblyFile(
-                            Path.GetFullPath(path),
-                            sharedTypes: [typeof(GamePlugin)],
-                            configure: config => config.PreferSharedTypes = true
-                        );
-                        loader.LoadContext.ResolvingUnmanagedDll += ResolveNativeLibrary;
-                        loaders.Add(loader);
-                        assembly = loader.LoadDefaultAssembly();
-                    }
+                    var fullPath = Path.GetFullPath(path);
+                    AddProbeDirectory(Path.GetDirectoryName(fullPath));
+                    var name = AssemblyName.GetAssemblyName(fullPath);
+                    var assembly =
+                        assemblies.FirstOrDefault(a => AssemblyName.ReferenceMatchesDefinition(a.GetName(), name))
+                        ?? context.LoadFromAssemblyPath(fullPath);
                     assemblies.Add(assembly);
                 }
             }
+
+            Volatile.Write(ref managedProbeDirectories, [.. probeDirectories]);
+
             var result = assemblies
                 .SelectMany(a => a.GetExportedTypes())
                 .Where(t => !t.IsAbstract && typeof(GamePlugin).IsAssignableFrom(t))
@@ -124,23 +155,85 @@ namespace Il2CppInspector.Plugins
             return result;
         }
 
+        private static Assembly ResolveManagedAssembly(AssemblyLoadContext loadContext, AssemblyName assemblyName)
+        {
+            if (string.IsNullOrEmpty(assemblyName.Name) || !string.IsNullOrEmpty(assemblyName.CultureName))
+                return null;
+            foreach (var directory in Volatile.Read(ref managedProbeDirectories))
+            {
+                var candidate = Path.Combine(directory, assemblyName.Name + ".dll");
+                if (File.Exists(candidate))
+                    return loadContext.LoadFromAssemblyPath(Path.GetFullPath(candidate));
+            }
+            return null;
+        }
+
         private static IntPtr ResolveNativeLibrary(Assembly _, string libraryName)
         {
             // Native assets are shared by all plugins in runtimes/<rid>/native rather than beside each DLL.
-            var directory = Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native");
             var extension =
                 OperatingSystem.IsWindows() ? ".dll"
                 : OperatingSystem.IsMacOS() ? ".dylib"
                 : ".so";
             var names = OperatingSystem.IsWindows()
                 ? new[] { libraryName, libraryName + extension }
-                : new[] { libraryName, libraryName + extension, "lib" + libraryName + extension };
-            foreach (var name in names)
+                : new[] { libraryName, libraryName + extension, "lib" + libraryName, "lib" + libraryName + extension };
+            foreach (var root in GetNativeProbeRoots())
             {
-                if (NativeLibrary.TryLoad(Path.Combine(directory, name), out var handle))
-                    return handle;
+                foreach (var rid in GetRuntimeIdentifiers())
+                {
+                    var directory = Path.Combine(root, "runtimes", rid, "native");
+                    if (!Directory.Exists(directory))
+                        continue;
+                    foreach (var name in names)
+                    {
+                        if (NativeLibrary.TryLoad(Path.Combine(directory, name), out var handle))
+                            return handle;
+                    }
+                }
             }
             return IntPtr.Zero;
         }
+
+        private static IEnumerable<string> GetNativeProbeRoots()
+        {
+            var baseDirectory = NormalizeDirectory(AppContext.BaseDirectory);
+            yield return baseDirectory;
+            var assemblyDirectory = Path.GetDirectoryName(typeof(GamePlugin).Assembly.Location);
+            if (!string.IsNullOrEmpty(assemblyDirectory))
+            {
+                var normalized = NormalizeDirectory(assemblyDirectory);
+                if (!pathComparer.Equals(normalized, baseDirectory))
+                    yield return normalized;
+            }
+        }
+
+        private static IEnumerable<string> GetRuntimeIdentifiers()
+        {
+            var current = RuntimeInformation.RuntimeIdentifier;
+            if (!string.IsNullOrEmpty(current))
+                yield return current;
+
+            var os =
+                OperatingSystem.IsWindows() ? "win"
+                : OperatingSystem.IsLinux() ? "linux"
+                : OperatingSystem.IsMacOS() ? "osx"
+                : null;
+            var arch = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "x64",
+                Architecture.Arm64 => "arm64",
+                _ => null,
+            };
+            if (os is not null && arch is not null)
+            {
+                var portable = $"{os}-{arch}";
+                if (!string.Equals(portable, current, StringComparison.OrdinalIgnoreCase))
+                    yield return portable;
+            }
+        }
+
+        private static string NormalizeDirectory(string path) =>
+            Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 }

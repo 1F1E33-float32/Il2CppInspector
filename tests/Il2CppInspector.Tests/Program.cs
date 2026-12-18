@@ -23,6 +23,9 @@ namespace Il2CppInspector.Tests
                 case "--metadata-version":
                     Common.IL2CPP.MetadataVersionDetectionTests.Run();
                     break;
+                case "--loader":
+                    Common.IL2CPP.Il2CppLoaderTests.Run();
+                    break;
                 case "--wasm":
                     Common.IL2CPP.WasmTests.Run(Optional(args, 1));
                     break;
@@ -65,7 +68,7 @@ namespace Il2CppInspector.Tests
                 default:
                     throw new ArgumentException(
                         "Usage: dotnet run --project tests/Il2CppInspector.Tests -c Release -- <mode> [arguments]; "
-                            + "modes: --plugins, --serialization, --cpp-layout, --unity-headers, --metadata-version, --wasm, --wasm-frontend, --managed-analysis, --managed-recovery, --managed-pipeline, --progress, --cli-targets, --plugin-cli, --stock, "
+                            + "modes: --plugins, --serialization, --cpp-layout, --unity-headers, --metadata-version, --loader, --wasm, --wasm-frontend, --managed-analysis, --managed-recovery, --managed-pipeline, --progress, --cli-targets, --plugin-cli, --stock, "
                             + "--pdb-fixture, --dwarf-fixture, --dwarf-globals, --game. See README.md for arguments."
                     );
             }
