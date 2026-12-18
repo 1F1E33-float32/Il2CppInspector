@@ -4,8 +4,8 @@
 
 ## 1. 环境与构建
 
-- `Il2CppInspector.slnx`：.NET 10 解决方案；`src/Common/VersionedSerialization.Generator` 是 Roslyn 源生成器，目标为 `netstandard2.0`，只能使用该框架可用的 API。
-- `Directory.Build.props` 统一设置 `TargetFramework=net10.0`、`ImplicitUsings=enable`、`Nullable=disable`、`TreatWarningsAsErrors=true`、`AnalysisLevel=latest`、`DebugType=embedded` 和 `SatelliteResourceLanguages=en`。两个 `VersionedSerialization*` 项目保留 `Nullable=enable`，源生成器另覆盖目标框架为 `netstandard2.0`。项目文件只声明差异；不要在禁用可空的项目里零散添加 `?` 注解，也不要重复引入隐式命名空间。
+- `Il2CppInspector.slnx`：.NET 11 解决方案；`src/Common/VersionedSerialization.Generator` 是 Roslyn 源生成器，目标为 `netstandard2.0`，只能使用该框架可用的 API。
+- `Directory.Build.props` 统一设置 `TargetFramework=net11.0`、`ImplicitUsings=enable`、`Nullable=disable`、`TreatWarningsAsErrors=true`、`AnalysisLevel=latest`、`DebugType=embedded` 和 `SatelliteResourceLanguages=en`。两个 `VersionedSerialization*` 项目保留 `Nullable=enable`，源生成器另覆盖目标框架为 `netstandard2.0`。项目文件只声明差异；不要在禁用可空的项目里零散添加 `?` 注解，也不要重复引入隐式命名空间。
 - 原生模拟运行库使用 `UnicornEngine.Unicorn` 预编译 NuGet 包，版本由 `UnicornPackageVersion` 统一声明；NuGet 还原时自动从 GitHub Release 下载至仓库根目录的 `packages/`，由 `RestoreAdditionalProjectSources` 提供本地源，已有包直接复用。`dotnet clean` 保留该依赖源。
 - Release 构建必须 0 警告、0 错误；不通过 `#pragma`、`!` 或 `NoWarn` 规避警告。`src/Common/VersionedSerialization.Generator` 新增或修改诊断 ID 时，同步更新 `AnalyzerReleases.Unshipped.md`（Roslyn 发布跟踪，缺失时报 RS2000/RS2008）。
 - .NET 使用 SDK 的 `UseArtifactsOutput`：编译输出在 `artifacts/bin/<项目名>/<配置>/`，中间文件与 NuGet 还原文件在 `artifacts/obj/<项目名>/`；构建配置目录为小写，显式 RID 时追加 `_<rid>`，不再追加单一目标框架。`dotnet publish` 只发布最终成品到 `artifacts/publish/`，不按项目、配置或 RID 再分层；GUI、CLI 与公共依赖位于该目录根部，库、插件和测试项目不单独发布。再次发布会替换 `ArtifactsPath` 内的目标成品目录。CLI Release 入口为 `artifacts/bin/Il2CppInspector.CLI/release/Il2CppInspector.dll`，通过 `dotnet` 启动。CLI 的 build / publish 目录中，插件 DLL、依赖清单和插件专属托管依赖统一平铺到 `plugins/`；CLI 已提供的公共依赖不重复复制，native 库集中放在 `runtimes/<rid>/native/`。可用 `-p:ArtifactsPath=<绝对路径>` 覆盖产物根目录。
