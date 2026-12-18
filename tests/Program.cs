@@ -67,7 +67,7 @@ namespace Il2CppInspector.Tests
                     break;
                 default:
                     throw new ArgumentException(
-                        "Usage: dotnet run --project tests/Il2CppInspector.Tests -c Release -- <mode> [arguments]; "
+                        "Usage: dotnet run --project tests -c Release -- <mode> [arguments]; "
                             + "modes: --plugins, --serialization, --cpp-layout, --unity-headers, --metadata-version, --loader, --wasm, --wasm-frontend, --managed-analysis, --managed-recovery, --managed-pipeline, --progress, --cli-targets, --plugin-cli, --stock, "
                             + "--pdb-fixture, --dwarf-fixture, --dwarf-globals, --game. See README.md for arguments."
                     );

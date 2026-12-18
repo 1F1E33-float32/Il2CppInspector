@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "src/Common/Il2CppInspector.Common/Outputs/ScriptResources"
 BADADDR = (1 << 64) - 1
 shared = (SCRIPTS / "shared_base.py").read_text(encoding="utf-8-sig")

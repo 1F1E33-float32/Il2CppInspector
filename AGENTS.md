@@ -12,7 +12,7 @@
 - `dotnet clean Il2CppInspector.slnx` 清理全部配置与 RID 的 build / publish 产物；传入 `-c` 不缩小清理范围。保留 NuGet 还原文件与 `packages/` 依赖源。根 `Directory.Build.targets` 只递归删除所选 `ArtifactsPath` 内的产物目录。
 - `src/GUI` 是 C# + Avalonia 12.2 桌面应用，项目为 `Il2CppInspector.GUI.csproj`，启用编译绑定。GUI 和 CLI 直接调用 Common 的 `AnalysisRunner`，不启动分析子进程、不使用 IPC。GUI 通过 `GamePlugins.Installed` 读取插件及输入要求。
 - CLI 引用 GUI 项目但不引用其程序集；解决方案构建会生成两个入口。发布 CLI 或解决方案时，由 CLI 先准备成品目录，再调用 GUI 发布到同一目录。GUI 不单独参与解决方案发布，避免重复清空目录；`--no-build` 复用同配置/RID 的构建结果。`src/GamePlugins.targets` 为两个宿主复制相同插件布局。GUI 入口为 `Il2CppInspector.GUI.exe`（或 `dotnet Il2CppInspector.GUI.dll`），CLI 入口保持 `Il2CppInspector`。
-- 源码放入 `src/CLI`、`src/GUI`、`src/Common/<项目名>` 或 `src/Plugins`，测试放入 `tests/<项目名>`；解决方案文件夹与磁盘目录对应。依赖中的 native runtime assets 只保留 Windows、Linux、macOS 的 x64 / ARM64 变体。
+- 源码放入 `src/CLI`、`src/GUI`、`src/Common/<项目名>` 或 `src/Plugins`，测试放入 `tests`；解决方案文件夹与磁盘目录对应。依赖中的 native runtime assets 只保留 Windows、Linux、macOS 的 x64 / ARM64 变体。
 - 新增插件项目时：
   - 目录 `src/Plugins/<GameId>/`，项目名 `Il2CppInspector.Plugin.<GameId>.csproj`（即程序集名），设置 `EnableDynamicLoading=true`、引用 Common，并显式设置 `RootNamespace` 为 `Il2CppInspector.Plugin.<game>`；
   - 加入 `Il2CppInspector.slnx` 的 `/src/Plugins/<game>/` 解决方案文件夹，同一游戏的各版本放在同一文件夹下；
@@ -38,7 +38,7 @@
 | `src/Common/Il2CppInspector.Managed` | 托管方法体恢复框架：Pipeline 调度、Frontends 指令转换、Intermediate 中间表示、Analysis 控制流与 SSA、Recovery 语义恢复、Emission CIL 生成。 |
 | `src/Plugins/<GameId>` | 单个游戏版本的插件。 |
 | `src/Plugins/Shared/<family>` | 多个游戏共用的插件源码，由各插件项目通过 `.props` 编入。 |
-| `tests/Il2CppInspector.Tests` | 集成测试控制台程序。 |
+| `tests` | 集成测试控制台程序。 |
 | `src/Common/Bin2Object`、`src/Common/VersionedSerialization*` | 二进制对象读写与版本化序列化。 |
 
 ## 3. 模块规范
@@ -77,11 +77,11 @@
 - 插件目录统一为：`<Game>Plugin.cs`、`<Game>Build.cs`（版本常量，可选）、`IL2CPP/`（适配器、二进制、默认值、运行时头）、`Model/`、`Next/Metadata/<Game>Records.cs`、`Reflection/`，不再按游戏名嵌套子目录。
 - 同一游戏的多个版本共享相同源码时，用 `<Compile Include="../<GameId>/..." Link="..." />` 链接，不复制文件；某版本需要不同实现时，再把该文件复制到本版本目录并去掉链接。
 - 嵌入资源的 `LogicalName` 固定为 `Il2CppInspector.Plugin.<game>.<文件名>`；共享资源沿用源版本或共享族的 `LogicalName`（如 `Il2CppInspector.Plugin.<family>.<文件名>`）。
-- 每个插件在 `tests/Il2CppInspector.Tests/Plugin/GameSampleTests.cs` 的 `Samples` 表中加一行（二进制文件名和基线）。
+- 每个插件在 `tests/Plugin/GameSampleTests.cs` 的 `Samples` 表中加一行（二进制文件名和基线）。
 
-### 3.4 `tests/Il2CppInspector.Tests`
+### 3.4 `tests`
 
-- `tests/Il2CppInspector.Tests` 是控制台程序，按模式分发（`Program.cs`）。新增模式须同时更新 `Program.cs` 的用法说明和 `tests/Il2CppInspector.Tests/README.md`。
+- `tests` 是控制台程序，按模式分发（`Program.cs`）。新增模式须同时更新 `Program.cs` 的用法说明和 `tests/README.md`。
 - 目录与生产代码对应：通用逻辑放 `Common/`，CLI 流程放 `CLI/`，插件测试放 `Plugin/`。
 - 所有游戏走同一套测试，不为单个游戏写专属测试或模式：`--plugins` 对每个已安装插件做相同的选择与拒绝检查；`--game <GameId> <样本目录> [输出目录]` 在真实样本上核对解码表大小和运行时布局基线，给出输出目录时再写 DummyDll 并验证引用解析。解码或布局变化导致基线改变时，须在提交说明中附逆向证据。
 - 断言使用 `TestAssert.Check`，只记录通过时用 `TestAssert.Pass`；仓库路径、fixture 路径和外部进程使用 `TestEnvironment`。测试中不捕获异常，失败直接终止。
@@ -196,23 +196,23 @@ csharpier format <改动路径>
 csharpier check <改动路径>
 dotnet build Il2CppInspector.slnx -c Release
 # 不需要本地游戏文件的测试
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --plugins
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --serialization
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --progress
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --cli-targets artifacts/bin/Il2CppInspector.CLI/release/Il2CppInspector.dll
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --cpp-layout
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --unity-headers
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --metadata-version
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --wasm
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --wasm-frontend
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-analysis
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-recovery
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --managed-pipeline
-python -I tests/Il2CppInspector.Tests/Common/Outputs/ScriptResourcesTests.py
+dotnet run --project tests -c Release --no-build -- --plugins
+dotnet run --project tests -c Release --no-build -- --serialization
+dotnet run --project tests -c Release --no-build -- --progress
+dotnet run --project tests -c Release --no-build -- --cli-targets artifacts/bin/Il2CppInspector.CLI/release/Il2CppInspector.dll
+dotnet run --project tests -c Release --no-build -- --cpp-layout
+dotnet run --project tests -c Release --no-build -- --unity-headers
+dotnet run --project tests -c Release --no-build -- --metadata-version
+dotnet run --project tests -c Release --no-build -- --wasm
+dotnet run --project tests -c Release --no-build -- --wasm-frontend
+dotnet run --project tests -c Release --no-build -- --managed-analysis
+dotnet run --project tests -c Release --no-build -- --managed-recovery
+dotnet run --project tests -c Release --no-build -- --managed-pipeline
+python -I tests/Common/Outputs/ScriptResourcesTests.py
 # 验证 GUI/CLI 联合发布与插件布局
 dotnet publish Il2CppInspector.slnx -c Release -r win-x64 --self-contained false
 # 修改插件时在真实样本上运行
-dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --game <GameId> <样本 Native 目录> [输出目录]
+dotnet run --project tests -c Release --no-build -- --game <GameId> <样本 Native 目录> [输出目录]
 ```
 
 - 修改输出或解码逻辑时，用修改前后的 CLI 在真实样本上对比输出：PDB/DWARF 应逐字节相同，`il2cpp.json` 与 `dump.cs` 应相同。C# 输出与 DummyDll 受并行导出顺序和 MVID 影响，每次运行都会不同，不能用来判断是否回归。
@@ -221,7 +221,7 @@ dotnet run --project tests/Il2CppInspector.Tests -c Release --no-build -- --game
 
 - 保留工作树中已有的未提交改动：不执行 `git checkout`/`restore`/`reset --hard`/`stash`/`clean` 等会丢弃改动的命令；除非明确要求，不要提交。
 - 不提交 `artifacts/`、`bin/`、`obj/` 和 `output/` 等生成内容。
-- 支持的游戏、`GameId` 或 CLI 选项变化时，同步更新 `tests/Il2CppInspector.Tests/Plugin/GameSampleTests.cs` 的 `Samples` 表和 CLI 帮助文本。
+- 支持的游戏、`GameId` 或 CLI 选项变化时，同步更新 `tests/Plugin/GameSampleTests.cs` 的 `Samples` 表和 CLI 帮助文本。
 - 提交信息使用 Conventional Commits 格式：`type(scope): summary`。
   - `type` 取 `feat`、`fix`、`refactor`、`perf`、`test`、`docs`、`chore`；
   - `scope` 用模块（如 `outputs`、`cli`、`plugins`）或游戏代号（小写）；

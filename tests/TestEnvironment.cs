@@ -11,7 +11,7 @@ namespace Il2CppInspector.Tests
             return Path.Combine(parts.Prepend(root.FullName).ToArray());
         }
 
-        internal static string FixturePath(string name) => RepositoryPath("tests", "Il2CppInspector.Tests", "Common", "Outputs", "Fixtures", name);
+        internal static string FixturePath(string name) => RepositoryPath("tests", "Common", "Outputs", "Fixtures", name);
 
         internal static (int ExitCode, string Output, string Errors) RunProcess(string executable, IEnumerable<string> arguments)
         {

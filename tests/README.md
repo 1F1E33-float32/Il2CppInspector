@@ -3,26 +3,26 @@
 `Program.cs` dispatches test modes across `Common/`, `CLI/`, `Plugin/` and `VersionedSerialization/`.
 
 ```bash
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --plugins
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --serialization
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --game <GameId> '<sample Native directory>' ['<output directory>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --cpp-layout [clang]
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --unity-headers [clang]
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --metadata-version
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --loader
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --wasm ['<WABT executable directory>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --wasm-frontend ['<WABT executable directory>'] ['<Wasm binary>'] ['<metadata file>'] ['<specification JSON directory>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --managed-analysis ['<Wasm binary>'] ['<metadata file>'] ['<specification JSON directory>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --managed-recovery ['<Wasm binary>'] ['<metadata file>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --managed-pipeline ['<Wasm binary>'] ['<metadata file>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --stock '<Unity player directory>'
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --plugin-cli '<CLI DLL>' '<isolated directory>'
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --cli-targets '<CLI DLL>'
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --progress
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --pdb-fixture '<output directory>' [llvm-pdbutil] ['<IDA idat executable>']
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --dwarf-fixture '<output directory>' [readelf] [gdb] ['<IDA idat executable>'] [llvm-symbolizer]
-dotnet run --project tests/Il2CppInspector.Tests -c Release -- --dwarf-globals '<Android sample directory>' '<output directory>' ['<IDA idat executable>']
-python -I tests/Il2CppInspector.Tests/Common/Outputs/ScriptResourcesTests.py
+dotnet run --project tests -c Release -- --plugins
+dotnet run --project tests -c Release -- --serialization
+dotnet run --project tests -c Release -- --game <GameId> '<sample Native directory>' ['<output directory>']
+dotnet run --project tests -c Release -- --cpp-layout [clang]
+dotnet run --project tests -c Release -- --unity-headers [clang]
+dotnet run --project tests -c Release -- --metadata-version
+dotnet run --project tests -c Release -- --loader
+dotnet run --project tests -c Release -- --wasm ['<WABT executable directory>']
+dotnet run --project tests -c Release -- --wasm-frontend ['<WABT executable directory>'] ['<Wasm binary>'] ['<metadata file>'] ['<specification JSON directory>']
+dotnet run --project tests -c Release -- --managed-analysis ['<Wasm binary>'] ['<metadata file>'] ['<specification JSON directory>']
+dotnet run --project tests -c Release -- --managed-recovery ['<Wasm binary>'] ['<metadata file>']
+dotnet run --project tests -c Release -- --managed-pipeline ['<Wasm binary>'] ['<metadata file>']
+dotnet run --project tests -c Release -- --stock '<Unity player directory>'
+dotnet run --project tests -c Release -- --plugin-cli '<CLI DLL>' '<isolated directory>'
+dotnet run --project tests -c Release -- --cli-targets '<CLI DLL>'
+dotnet run --project tests -c Release -- --progress
+dotnet run --project tests -c Release -- --pdb-fixture '<output directory>' [llvm-pdbutil] ['<IDA idat executable>']
+dotnet run --project tests -c Release -- --dwarf-fixture '<output directory>' [readelf] [gdb] ['<IDA idat executable>'] [llvm-symbolizer]
+dotnet run --project tests -c Release -- --dwarf-globals '<Android sample directory>' '<output directory>' ['<IDA idat executable>']
+python -I tests/Common/Outputs/ScriptResourcesTests.py
 ```
 
 - `--plugins` verifies case-insensitive selection, truncated/foreign input rejection, runtime header parsing and `Samples` registration for every installed plugin.

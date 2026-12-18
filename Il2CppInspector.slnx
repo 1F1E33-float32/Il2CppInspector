@@ -83,6 +83,6 @@
     <Project Path="src/Plugins/ZZZ_CN_Windows_3.4.0/Il2CppInspector.Plugin.ZZZ_CN_Windows_3.4.0.csproj" />
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="tests/Il2CppInspector.Tests/Il2CppInspector.Tests.csproj" />
+    <Project Path="tests/Il2CppInspector.Tests.csproj" />
   </Folder>
 </Solution>
