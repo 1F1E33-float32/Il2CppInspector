@@ -40,6 +40,9 @@
   <Folder Name="/src/Plugins/BH3/">
     <Project Path="src/Plugins/BH3_CN_Windows_9.1.0/Il2CppInspector.Plugin.BH3_CN_Windows_9.1.0.csproj" />
   </Folder>
+  <Folder Name="/src/Plugins/CODEPHIL/">
+    <Project Path="src/Plugins/CODEPHIL_xx_Android_x.x.x/Il2CppInspector.Plugin.CODEPHIL_xx_Android_x.x.x.csproj" />
+  </Folder>
   <Folder Name="/src/Plugins/Cy/">
     <Project Path="src/Plugins/Cy_JP_Windows_x.x.x/Il2CppInspector.Plugin.Cy_JP_Windows_x.x.x.csproj" />
   </Folder>

@@ -215,6 +215,7 @@ Options:
                             LostSword_OS_Android_x.x.x accepts encrypted or decrypted metadata
                             LAD_xx_Android_x.x.x accepts verified 6.0.0 / 6.5.0 X3Engine metadata
                             LimbusCompany_OS_Windows_1.119.1 accepts encrypted metadata
+                            CODEPHIL_xx_Android_x.x.x emulates the decoder of Code Philosophy metadata
                             ABC_CN_Windows_0.75.2, HYG_CN_Windows_1.0.0 and HYG_OS_Windows_1.0.0 accept MHY v1 metadata
                             Auto-detect when omitted
       --unity-version <v>   Final/patch Unity version override (e.g. 2021.3.0f1)

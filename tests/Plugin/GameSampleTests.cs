@@ -26,6 +26,11 @@ internal static class GameSampleTests
             "UserAssembly.dll",
             "types=77799 methods=561798 fields=362445 params=460434 literals=104856 typeRefs=469900 methodSpecs=251755 usages=348209 attributes=41122 Il2CppClass=0xD8 Il2CppClass.static_fields=0x30 Il2CppClass.vtable_count=0xCE MethodInfo=0x40 MethodInfo.flags=0x30 Il2CppCodeRegistration=0x98 Il2CppMetadataRegistration=0xA8"
         ),
+        // 0x7947CD8 (VGAME 0.1.32.5) checks the 0x148-byte container header and decrypts its payload through the block routine at 0x794E6AC.
+        ["CODEPHIL_xx_Android_x.x.x"] = (
+            "libil2cpp.so",
+            "types=46199 methods=372874 fields=248516 params=398200 literals=62362 typeRefs=187934 methodSpecs=505126 usages=399466 attributes=0 Il2CppClass=0x338 Il2CppClass.static_fields=0xB8 Il2CppClass.vtable_count=0x12A MethodInfo=0x58 MethodInfo.flags=0x4C Il2CppCodeRegistration=0x88 Il2CppMetadataRegistration=0x80"
+        ),
         ["Cy_JP_Windows_x.x.x"] = (
             "GameAssembly.dll",
             """
