@@ -57,6 +57,7 @@
     <Project Path="src/Plugins/Genshin_CN_Windows_7.2.0/Il2CppInspector.Plugin.Genshin_CN_Windows_7.2.0.csproj" />
   </Folder>
   <Folder Name="/src/Plugins/HSR/">
+    <Project Path="src/Plugins/HSR_CN_Windows_4.8.51/Il2CppInspector.Plugin.HSR_CN_Windows_4.8.51.csproj" />
     <Project Path="src/Plugins/HSR_CN_Windows_4.6.51/Il2CppInspector.Plugin.HSR_CN_Windows_4.6.51.csproj" />
     <Project Path="src/Plugins/HSR_OS_Windows_4.6.0/Il2CppInspector.Plugin.HSR_OS_Windows_4.6.0.csproj" />
   </Folder>

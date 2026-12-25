@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RootNamespace>Il2CppInspector.Plugin.HSR</RootNamespace>
+  </PropertyGroup>
+  <Import Project="../Shared/Morax/Morax.props" />
+  <ItemGroup>
+    <ProjectReference Include="../../Common/Il2CppInspector.Common/Il2CppInspector.Common.csproj" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/IL2CPP/HsrDefaults.cs" Link="IL2CPP/HsrDefaults.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/IL2CPP/HsrMetadata.cs" Link="IL2CPP/HsrMetadata.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/IL2CPP/HsrMorax.cs" Link="IL2CPP/HsrMorax.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/IL2CPP/HsrUsages.cs" Link="IL2CPP/HsrUsages.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/Model/HsrNativeModel.cs" Link="Model/HsrNativeModel.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/Next/Metadata/HsrRecords.cs" Link="Next/Metadata/HsrRecords.cs" />
+    <Compile Include="../HSR_OS_Windows_4.6.0/Reflection/HsrGenerics.cs" Link="Reflection/HsrGenerics.cs" />
+  </ItemGroup>
+</Project>
