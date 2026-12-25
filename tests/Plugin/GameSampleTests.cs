@@ -53,6 +53,10 @@ internal static class GameSampleTests
             "YuanShen.exe",
             "types=89746 methods=741021 fields=445462 params=555919 literals=87252 typeRefs=690935 methodSpecs=581626 usages=383821 attributes=75885 Il2CppClass=0xD8 Il2CppClass.static_fields=0x38 Il2CppClass.vtable_count=0xBE MethodInfo=0x38 MethodInfo.flags=0x2C Il2CppCodeRegistration=0xA8 Il2CppMetadataRegistration=0x100"
         ),
+        ["HSR_CN_Windows_4.8.51"] = (
+            "GameAssembly.dll",
+            "types=99618 methods=890400 fields=453854 params=806635 literals=156257 typeRefs=898805 methodSpecs=1051800 usages=738271 attributes=621303 Il2CppClass=0xC0 Il2CppClass.static_fields=0x88 Il2CppClass.vtable_count=0xB0 MethodInfo=0x1 MethodInfo.flags=none Il2CppCodeRegistration=0xB0 Il2CppMetadataRegistration=0x88"
+        ),
         ["HSR_CN_Windows_4.6.51"] = ("GameAssembly.dll", null),
         ["HSR_OS_Windows_4.6.0"] = ("GameAssembly.dll", null),
         ["HYG_CN_Windows_1.0.0"] = (
